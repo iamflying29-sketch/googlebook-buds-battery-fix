@@ -216,7 +216,11 @@ it knocks once:
   services reconnects.
 
 20 seconds after each knock, the helper checks Play services' log for the earbuds' report. Only then
-does it count the knock as done. Otherwise the app says "Needs attention" with the reason. If the
+does it count the knock as done. Otherwise the app says "Needs attention" with the reason, and the
+helper waits the normal 90 seconds before it tries again. That warning clears itself as soon as the
+earbuds are put away, disconnect or report again. I added this after I opened the case and closed it
+again at once: the earbuds were asleep but still listed as connected, and the helper had knocked every
+21 seconds and kept the warning for a day. If the
 pop-up ever drops the earbuds although they reported less than 112 seconds earlier, the self-check
 says so too, because that would mean Play services missed the report or an update shortened its 2
 minute limit. When the pop-up does drop the earbuds, the helper knocks at once, and the stored values

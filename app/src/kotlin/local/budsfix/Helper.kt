@@ -236,6 +236,7 @@ object Helper {
     private var lastQuietAt = 0L
     private var quietCheckAfter = 0L               // wall clock: no new look before then (app in use, or not the cause)
     @Volatile private var knockBusyUntil = 0L      // wall clock: a knock is waiting for Play services' report
+    @Volatile private var guardFailedAt = 0L       // wall clock of the last failed knock while its warning stands
     @Volatile private var quietBusy = false         // a stop is in progress
     private val markLock = Object()
     @Volatile private var markedUser: Int? = null   // user in which we set the stopped mark, until it is cleared
@@ -650,7 +651,18 @@ object Helper {
                 val w = watched.values.firstOrNull { isPixelBuds(it.device) }
                 val real = w?.lastReal
                 // Only with the buds connected here and out of the case (both last really reported "not charging").
-                if (w != null && real != null && real.leftCharging == "false" && real.rightCharging == "false" && connected(w.device)) {
+                val present = w != null && real != null && real.leftCharging == "false" && real.rightCharging == "false" && connected(w.device)
+                // A failed knock's warning ends when the buds are put away or disconnect, or when they report again.
+                if (guardFailedAt > 0L) {
+                    if (!present) {
+                        guardFailedAt = 0L
+                        health("popup-guard", "ok", "the buds were put away or disconnected after a knock they did not answer (${now()})")
+                    } else if (lastReportWall > guardFailedAt) {
+                        guardFailedAt = 0L
+                        health("popup-guard", "ok", "the buds reported again after a knock they did not answer (${now()})")
+                    }
+                }
+                if (present && w != null) {
                     val now = System.currentTimeMillis()
                     val route = audioRoute(w.device)
                     val playing = route != null
@@ -957,7 +969,10 @@ object Helper {
                 // An RFCOMM attempt that the buds refuse can still knock Play services' stream off (seen on the
                 // tablet 2026-11-11), so it is judged by the report below, like a knock that opened.
                 if (!viaRfcomm) {
-                    knockBusyUntil = System.currentTimeMillis() + 15_000
+                    // Wait the normal interval before the next try (2026-11-19 07:07: unreachable buds were
+                    // knocked every 21 s otherwise).
+                    knockBusyUntil = System.currentTimeMillis() + KNOCK_AFTER_MS
+                    guardFailedAt = System.currentTimeMillis()
                     health("popup-guard", "attention", "the last knock did not work ($result) at ${now()}")
                     return@Thread
                 }
@@ -968,9 +983,11 @@ object Helper {
                 if (t != null && t >= startedWall) {
                     if (t > lastReportWall) lastReportWall = t
                     log("pop-up guard: Play services got the buds' report ${(t - startedWall) / 100 / 10.0} s after the knock")
+                    guardFailedAt = 0L
                     health("popup-guard", "ok", "kept Google's pop-up current; ${synchronized(knockTimes) { knockTimes.size }} knocks in the last hour")
                 } else {
-                    knockBusyUntil = 0L
+                    knockBusyUntil = System.currentTimeMillis() + KNOCK_AFTER_MS
+                    guardFailedAt = System.currentTimeMillis()
                     if (viaRfcomm) rfcommPort = 0
                     log("pop-up guard: no report from the buds within ${KNOCK_VERIFY_MS / 1000} s of the knock")
                     health("popup-guard", "attention", "after the knock at ${now()}, Play services got no report from the buds within " +

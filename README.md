@@ -67,6 +67,8 @@ Android app starts it again after every restart.
   close; a switch file turns the closing on.
 * On a device where I switch it on, it turns Wireless debugging back on when Android turned it off
   because Wi-Fi dropped for a moment.
+* When Bluetooth crashes, it saves the system log from the 10 minutes before the crash, so the cause
+  can be traced later.
 * Once after every Bluetooth start, it looks in Bluetooth's own log to see whether the Pixel Buds are
   on LE Audio's auto-connect list. If they are, or if they are connected, it changes nothing. If not,
   and LE Audio is allowed for them, it re-applies their LE Audio setting, which puts them back on the
@@ -316,6 +318,18 @@ Out of the box this check only writes to the log which links it would close. The
 If you use Google's cross-device features with a phone, keep the phone on the same Wi-Fi network as the
 laptop. Then those features use Wi-Fi instead of a Bluetooth LE link.
 
+### Recording Bluetooth crashes
+
+When Bluetooth crashed on November 25, the system log from before the crash had already rolled over by
+the time I looked, so its cause could not be traced. Android's Bluetooth manager keeps a list of the
+times Bluetooth crashed since the device started. 15 seconds after every start of the helper, which a
+Bluetooth restart always causes, and every 10 minutes, the helper reads that list from the Bluetooth
+service's report, with a 10 second deadline and a 4 MB cap, and compares its length with the number it
+saved before. When it grew, the helper saves the system log from 10 minutes before the first new crash,
+with a 12 MB cap and a 30 second deadline, together with the Bluetooth service's report, into
+`bt-crashes/`. It only reads and saves; it changes nothing on the device. A record is about 3 to 4 MB,
+and recording stops when the folder reaches 100 MB.
+
 ### Keeping Wireless debugging on, on the Tab P12
 
 Only with the file `keep-wireless-debugging` in the helper's folder, the helper checks every 30
@@ -455,6 +469,9 @@ shows a notification.
   00:05:36, after Lenovo Vantage had held them alone for 607 and 645 seconds. Lenovo Vantage kept
   running in the same process without an error, nothing reconnected, Bluetooth stayed on, and my
   earbuds stayed connected over LE Audio.
+* **The crash recorder:** a test run by hand read the Bluetooth manager's list of the three crashes of
+  November 25, and read 10 minutes of system log, about 3.3 million characters, in 0.2 seconds, without
+  writing anything. No Bluetooth crash has happened since, so it has not yet saved a real record.
 * **Wireless debugging on my Tab P12:** on November 11 at 21:56, Android turned Wireless debugging off
   after a Wi-Fi drop, and the helper switched it back on within the same minute.
 * **The self-check and the warning:** on my Googlebook every check passed. I added a test line marked
@@ -652,7 +669,7 @@ and restarts the helper with the new code. I tested this on my Googlebook.
 
 ### Testing it yourself
 
-The helper has eight test runs. Each one runs by hand, exits by itself, and leaves the running fix
+The helper has nine test runs. Each one runs by hand, exits by itself, and leaves the running fix
 alone. Copy the app to the device first, then run them from `/data/local/tmp/budsfix`:
 
 ```bash
@@ -665,6 +682,7 @@ adb shell 'cd /data/local/tmp/budsfix && timeout 45 app_process -cp helper-test.
 adb shell 'cd /data/local/tmp/budsfix && timeout 20 app_process -cp helper-test.apk / local.budsfix.Helper test-mark'
 adb shell 'cd /data/local/tmp/budsfix && timeout 40 app_process -cp helper-test.apk / local.budsfix.Helper test-quiet-timing'
 adb shell 'cd /data/local/tmp/budsfix && timeout 30 app_process -cp helper-test.apk / local.budsfix.Helper test-vantage-links'
+adb shell 'cd /data/local/tmp/budsfix && timeout 60 app_process -cp helper-test.apk / local.budsfix.Helper test-bt-crash'
 ```
 
 * `test-log-reader` checks the log reader's three endings: finished, stopped at the size cap and
@@ -684,6 +702,8 @@ adb shell 'cd /data/local/tmp/budsfix && timeout 30 app_process -cp helper-test.
   playback changes for 8 seconds.
 * `test-vantage-links` changes nothing. It lists the connected LE devices and, for each one that is not
   paired, the apps that hold its link.
+* `test-bt-crash` changes nothing and writes nothing. It prints the Bluetooth crash times of this start
+  of the device and how large a record of the last 10 minutes of system log would be.
 
 ## Uninstalling
 
@@ -756,9 +776,10 @@ with `adb shell rm -r /data/local/tmp/budsfix`.
   reads the Bluetooth service's report only when a device that is not paired has been connected over LE
   for at least 2 minutes, at most once every 2 minutes, with a 10 second deadline and a 4 MB cap.
 * Besides its monthly log, it rewrites only its own small state files in `/data/local/tmp/budsfix`:
-  `health.txt`, `versions.txt`, `le-audio-rearm.txt`, `last-real.txt`, `stream-channel.txt` and
-  `stopped-mark.txt`. The evidence records go to `evidence/`, one file per moment, at most one a
-  minute, and recording stops when the folder reaches 30 MB. The test runs described below use their
+  `health.txt`, `versions.txt`, `le-audio-rearm.txt`, `last-real.txt`, `stream-channel.txt`,
+  `stopped-mark.txt` and `bt-crash-seen.txt`. The evidence records go to `evidence/`, one file per
+  moment, at most one a minute, and recording stops when the folder reaches 30 MB. The Bluetooth crash
+  records go to `bt-crashes/`, and recording stops when that folder reaches 100 MB. The test runs described below use their
   own files whose names start with `test-`.
 * It never makes up a value. It only writes back a reading that the earbuds reported shortly before.
 * Every Bluetooth call is watched, and a call that hangs for 20 seconds ends the helper so the
@@ -819,7 +840,7 @@ with `adb shell rm -r /data/local/tmp/budsfix`.
   * `src/kotlin/local/budsfix/Helper.kt` is the helper that watches and corrects the stored values,
     keeps Google's pop-up right, keeps the Classic link quiet during LE Audio, closes links only Lenovo
     Vantage holds, does the LE Audio step, keeps Wireless debugging on where asked, records evidence and
-    runs the self-check;
+    Bluetooth crashes, and runs the self-check;
   * `Fixer.kt` installs the supervisor script and keeps the fix running;
   * `Adb.kt` and `AdbClient.kt` are the app's own connection to the device's Wireless debugging;
   * `EnsureJob.kt` and `Receivers.kt` are the checks at every restart and every 15 minutes, and the

@@ -211,6 +211,23 @@ object Helper {
     private const val VANTAGE_ONLY_MIN_MS = 60_000L               // held only by Vantage at least this long
     private const val VANTAGE_DUMP_MIN_GAP_MS = 2 * 60_000L       // at most one Bluetooth report read per this time
     private const val BT_DUMP_CAP_BYTES = 4 * 1024 * 1024
+
+    // ---- Bluetooth crash recorder (see checkBtCrashes()) ----
+    /**
+     * On 2026-11-25 at 05:15 the Bluetooth chip reported a hardware error and the stack aborted three times; by the
+     * time anyone looked, the system log from before the crash had rolled over, so its cause could not be traced.
+     * The Bluetooth manager keeps a list of crash times for the current boot ("Bluetooth crashed N times"). At every
+     * helper start (a Bluetooth restart restarts the helper) and every BT_CRASH_CHECK_EVERY_MS, the helper compares
+     * that count with the one it saved; when it grew, it saves the Bluetooth manager report and the system log from
+     * BT_CRASH_LOG_BEFORE_MS before the first new crash into BT_CRASH_DIR. Read only, bounded, never deletes.
+     */
+    private val BT_CRASH_DIR = File("$DIR/bt-crashes")
+    private val BT_CRASH_SEEN_FILE = File("$DIR/bt-crash-seen.txt")
+    private const val BT_CRASH_CHECK_EVERY_MS = 10 * 60_000L
+    private const val BT_CRASH_LOG_BEFORE_MS = 10 * 60_000L
+    private const val BT_CRASH_LOG_CAP_BYTES = 12 * 1024 * 1024
+    private const val BT_CRASH_LOG_DEADLINE_MS = 30_000L
+    private const val BT_CRASH_DIR_CAP_BYTES = 100L * 1024 * 1024
     /** Play services' LE stream channel to the buds, saved as "address|channel" for when the log has rolled over. */
     private val PSM_FILE = File("$DIR/stream-channel.txt")
     /** Present to switch the guard off (nothing else is affected). */
@@ -265,6 +282,8 @@ object Helper {
     @Volatile private var guardFailedAt = 0L       // wall clock of the last failed knock while its warning stands
     @Volatile private var quietBusy = false         // a stop is in progress
     private var lastVantageCheck = 0L               // elapsedRealtime of the last Vantage link check
+    private var lastBtCrashCheck = 0L               // elapsedRealtime of the last crash-list check
+    @Volatile private var btCrashSaving = false     // a crash record is being written
     private var lastBtDump = 0L                     // elapsedRealtime of the last Bluetooth report read
     private val leFirstSeen = HashMap<String, Long>()  // unpaired LE device address -> elapsedRealtime first seen
     private val vantageLogged = HashMap<String, Long>() // address -> elapsedRealtime of the last log line about it
@@ -362,6 +381,20 @@ object Helper {
                 timed("unsubscribe") { try { am?.unregisterAudioPlaybackCallback(cb); true } catch (e: Throwable) { "failed: $e" } }
                 System.out.flush(); System.exit(0)
             }
+            if (args.firstOrNull() == "test-bt-crash") {
+                Looper.prepareMainLooper()
+                val t0 = SystemClock.uptimeMillis()
+                val r = runBounded(listOf("/system/bin/dumpsys", "bluetooth_manager"), BT_DUMP_CAP_BYTES, LOG_DEADLINE_MS)
+                println("Bluetooth report: ${r.text.length} characters, ended by ${r.ended}, in ${SystemClock.uptimeMillis() - t0} ms")
+                println("crash times this boot: ${btCrashTimes(r.text)}")
+                println("saved state: ${try { BT_CRASH_SEEN_FILE.readText().trim() } catch (_: Throwable) { "none" }}; boot id now ${bootId().take(8)}")
+                val t1 = SystemClock.uptimeMillis()
+                val since = (System.currentTimeMillis() - BT_CRASH_LOG_BEFORE_MS) / 1000.0
+                val logs = runBounded(listOf("/system/bin/logcat", "-d", "-b", "main,system,crash", "-v", "threadtime",
+                    "-T", String.format(Locale.US, "%.3f", since)), BT_CRASH_LOG_CAP_BYTES, BT_CRASH_LOG_DEADLINE_MS)
+                println("a record of the last ${BT_CRASH_LOG_BEFORE_MS / 60_000} minutes of log would hold ${logs.text.length} characters (ended by ${logs.ended}, ${SystemClock.uptimeMillis() - t1} ms); nothing written")
+                System.out.flush(); System.exit(0)
+            }
             if (args.firstOrNull() == "test-vantage-links") {
                 Looper.prepareMainLooper()
                 try { Class.forName("android.app.ActivityThread").getMethod("initializeMainlineModules").invoke(null) } catch (_: Throwable) {}
@@ -432,6 +465,7 @@ object Helper {
         worker.post(::rescan)
         worker.postDelayed(::guard, GUARD_IDLE_EVERY_MS)
         worker.post { registerPlaybackWatch() }
+        worker.postDelayed({ checkBtCrashes() }, 15_000)
         Looper.loop()
     }
 
@@ -604,6 +638,7 @@ object Helper {
                 maybeRearm()
                 keepWirelessDebugging()
                 vantageLinkCheck()
+                if (SystemClock.elapsedRealtime() - lastBtCrashCheck >= BT_CRASH_CHECK_EVERY_MS) checkBtCrashes()
                 if (!firstCheckDone) {
                     firstCheckDone = true
                     val problems = synchronized(this) { health.values.count { it.first == "attention" } }
@@ -1233,6 +1268,79 @@ object Helper {
      * AdbDebuggingManager), never when the person switched it off, only once Wi-Fi is connected again, and at
      * most 3 times an hour.
      */
+    /** The crash times the Bluetooth manager lists for this boot ("MM-dd HH:mm:ss.SSS"), or null if unreadable. */
+    private fun btCrashTimes(report: String): List<String>? {
+        val lines = report.lineSequence().toList()
+        val i = lines.indexOfFirst { it.startsWith("Bluetooth crashed ") && it.trimEnd().endsWith("times") }
+        if (i < 0) return null
+        val n = lines[i].removePrefix("Bluetooth crashed ").substringBefore(' ').toIntOrNull() ?: return null
+        val times = lines.drop(i + 1).takeWhile { Regex("^\\s+\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}\\.\\d{3}\\s*$").matches(it) }.map { it.trim() }
+        // The listed times are what is compared (the manager may keep fewer than the count says).
+        return if (n >= 0) times else null
+    }
+
+    /** See BT_CRASH_DIR. Runs on the worker; the saving itself runs on its own thread. */
+    private fun checkBtCrashes() {
+        lastBtCrashCheck = SystemClock.elapsedRealtime()
+        if (btCrashSaving) return
+        try {
+            val r = runBounded(listOf("/system/bin/dumpsys", "bluetooth_manager"), BT_DUMP_CAP_BYTES, LOG_DEADLINE_MS)
+            if (r.ended != "done") return
+            val times = btCrashTimes(r.text) ?: return
+            val boot = bootId()
+            val saved = try { BT_CRASH_SEEN_FILE.readText().trim().split('|') } catch (_: Throwable) { null }
+            val seenCount = when {
+                saved == null || saved.size < 2 -> { // first run ever: start counting from now, nothing to recover
+                    BT_CRASH_SEEN_FILE.writeText("$boot|${times.size}\n"); return
+                }
+                saved[0] != boot -> 0                 // a new boot: every crash in its list is new
+                else -> saved[1].toIntOrNull() ?: times.size
+            }
+            if (times.size <= seenCount) {
+                if (times.size < seenCount || saved[0] != boot) BT_CRASH_SEEN_FILE.writeText("$boot|${times.size}\n")
+                health("bt-crash-recorder", "ok", "watching for Bluetooth crashes (${times.size} this boot)")
+                return
+            }
+            val newTimes = times.drop(seenCount)
+            BT_CRASH_SEEN_FILE.writeText("$boot|${times.size}\n")
+            val year = java.util.Calendar.getInstance().get(java.util.Calendar.YEAR)
+            val first = try { SimpleDateFormat("yyyy MM-dd HH:mm:ss.SSS", Locale.US).parse("$year ${newTimes.first()}")?.time } catch (_: Throwable) { null }
+                ?: (System.currentTimeMillis() - BT_CRASH_LOG_BEFORE_MS)
+            val report = r.text
+            btCrashSaving = true
+            Thread({
+                try { saveBtCrash(newTimes, first, report) } catch (e: Throwable) { log("Bluetooth crash recorder failed: $e") } finally { btCrashSaving = false }
+            }, "budsfix-btcrash").apply { isDaemon = true; start() }
+        } catch (e: Throwable) {
+            log("Bluetooth crash check failed: $e")
+        }
+    }
+
+    private fun saveBtCrash(newTimes: List<String>, firstWall: Long, report: String) {
+        val used = BT_CRASH_DIR.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+        if (used > BT_CRASH_DIR_CAP_BYTES) {
+            log("Bluetooth crash recorder: Bluetooth crashed at ${newTimes.joinToString()}, but the folder is full; not recording")
+            health("bt-crash-recorder", "attention", "Bluetooth crashed at ${newTimes.joinToString()}; the crash folder is full, so nothing was saved")
+            return
+        }
+        val since = (firstWall - BT_CRASH_LOG_BEFORE_MS) / 1000.0
+        val logs = runBounded(listOf("/system/bin/logcat", "-d", "-b", "main,system,crash", "-v", "threadtime",
+            "-T", String.format(Locale.US, "%.3f", since)), BT_CRASH_LOG_CAP_BYTES, BT_CRASH_LOG_DEADLINE_MS)
+        val stamp = SimpleDateFormat("yyyy-MM-dd/HHmmss", Locale.US).format(Date())
+        val f = File(BT_CRASH_DIR, "$stamp-bluetooth-crash.txt")
+        f.parentFile?.mkdirs()
+        f.bufferedWriter().use { w ->
+            w.write("Bluetooth crashed at: ${newTimes.joinToString()}\n")
+            w.write("saved at ${now()} on ${android.os.Build.MODEL}, build ${android.os.Build.FINGERPRINT}\n")
+            w.write("system log from ${BT_CRASH_LOG_BEFORE_MS / 60_000} minutes before the first crash (ended by ${logs.ended}, ${logs.text.length} characters):\n")
+            w.write(logs.text)
+            w.write("\n--- Bluetooth manager report (dumpsys bluetooth_manager) ---\n")
+            w.write(report)
+        }
+        log("Bluetooth crash recorder: Bluetooth crashed at ${newTimes.joinToString()}; saved the logs from ${BT_CRASH_LOG_BEFORE_MS / 60_000} minutes before to ${f.path}")
+        health("bt-crash-recorder", "info", "Bluetooth crashed at ${newTimes.joinToString()}; the logs from before it are saved in ${f.path}")
+    }
+
     /** Runs from the 30 s check; see VANTAGE_ACT_FILE. Cheap unless an unpaired LE link has been open for minutes. */
     private fun vantageLinkCheck() {
         val now = SystemClock.elapsedRealtime()

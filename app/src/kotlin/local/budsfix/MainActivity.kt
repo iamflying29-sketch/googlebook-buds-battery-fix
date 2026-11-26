@@ -57,7 +57,13 @@ class MainActivity : Activity() {
                 "Buds app is in the background and not updating firmware, Buds Battery Fix stops it with " +
                 "Android's regular stop and closes the idle Classic link. For that moment, usually well under a " +
                 "second, the app carries Android's stopped mark so it does not reconnect at once. Its jobs, " +
-                "alarms and notifications stay, and opening the app reconnects it as usual.\n\n" +
+                "alarms and notifications stay, and opening the app reconnects it as usual. It reacts the moment " +
+                "audio starts playing.\n\n" +
+                "Lenovo Vantage attaches to almost every Bluetooth LE device that connects, as if it were a Lenovo " +
+                "accessory, and keeps the link open after the app that opened it has let go. When only Lenovo " +
+                "Vantage holds a link to a device that is not paired, for at least a minute, Buds Battery Fix " +
+                "closes that link. Paired devices, such as your earbuds or a Lenovo mouse, are never touched, and " +
+                "Lenovo Vantage keeps working.\n\n" +
                 "It also keeps your Pixel Buds on LE Audio's auto-connect list. When Bluetooth starts at a " +
                 "restart, it can take the buds off that list by mistake, so they no longer connect by " +
                 "themselves. Once after every Bluetooth start, Buds Battery Fix looks in Bluetooth's own log. " +

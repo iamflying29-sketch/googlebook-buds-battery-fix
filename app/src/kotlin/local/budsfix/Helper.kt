@@ -183,8 +183,34 @@ object Helper {
     /** The mark is never kept longer than this; a watchdog thread clears it if anything stalls. */
     private const val STOPPED_MARK_LIMIT_MS = 3_000L
     private const val QUIET_MIN_GAP_MS = 3 * 60_000L
+    /** A prepared log check stays valid this long while the Classic link stays up. */
+    private const val PREPARED_VALID_MS = 2 * 60_000L
+    /** After playback starts, how long the fast check keeps looking for the audio to reach the buds over LE Audio. */
+    private const val FAST_WINDOW_MS = 3_000L
+    private const val FAST_STEP_MS = 150L
     /** Present to switch the flanging fix off. */
     private val NO_QUIET_FILE = File("$DIR/no-classic-quiet")
+
+    // ---- Links held only by Lenovo Vantage (see vantageLinkCheck()) ----
+    /**
+     * Lenovo Vantage 1.3.2611.9 attaches its own GATT client to almost every LE device that connects, requests
+     * HIGH connection priority and the 2M PHY on that link, and keeps the link open after the app that opened it
+     * (Play services Nearby) has let go (Android's Bluetooth log, 2026-11-25). Seen 23:55: two LE links to the
+     * owner's phone held only by Vantage after Nearby moved to Wi-Fi. Such links carry nothing anyone uses,
+     * but keep the shared Intel radio busy next to the LE Audio stream. This check finds unpaired LE links whose only
+     * GATT holders are Vantage, for at least VANTAGE_ONLY_MIN_MS, and closes them with disconnectAcl on the LE
+     * transport. Paired devices (real Lenovo accessories such as a mouse are paired), links any other app holds, and
+     * the Pixel Buds are never touched. Vantage keeps working; after its links closed at 22:02:25 it did not reconnect.
+     * By default it only logs what it would close (log-only mode); the file VANTAGE_ACT_FILE switches the closing on.
+     */
+    private val VANTAGE_ACT_FILE = File("$DIR/close-vantage-only-links")
+    private val NO_VANTAGE_CHECK_FILE = File("$DIR/no-vantage-link-check")
+    private const val VANTAGE_PKG = "com.lenovo.vantage"
+    private const val VANTAGE_CHECK_EVERY_MS = 60_000L
+    private const val VANTAGE_LINK_MIN_AGE_MS = 2 * 60_000L       // only look at links open at least this long
+    private const val VANTAGE_ONLY_MIN_MS = 60_000L               // held only by Vantage at least this long
+    private const val VANTAGE_DUMP_MIN_GAP_MS = 2 * 60_000L       // at most one Bluetooth report read per this time
+    private const val BT_DUMP_CAP_BYTES = 4 * 1024 * 1024
     /** Play services' LE stream channel to the buds, saved as "address|channel" for when the log has rolled over. */
     private val PSM_FILE = File("$DIR/stream-channel.txt")
     /** Present to switch the guard off (nothing else is affected). */
@@ -238,6 +264,20 @@ object Helper {
     @Volatile private var knockBusyUntil = 0L      // wall clock: a knock is waiting for Play services' report
     @Volatile private var guardFailedAt = 0L       // wall clock of the last failed knock while its warning stands
     @Volatile private var quietBusy = false         // a stop is in progress
+    private var lastVantageCheck = 0L               // elapsedRealtime of the last Vantage link check
+    private var lastBtDump = 0L                     // elapsedRealtime of the last Bluetooth report read
+    private val leFirstSeen = HashMap<String, Long>()  // unpaired LE device address -> elapsedRealtime first seen
+    private val vantageLogged = HashMap<String, Long>() // address -> elapsedRealtime of the last log line about it
+    // Prepared check (2026-11-25: the 4 s guard tick let LE Audio and the app's Classic link overlap for about 4 s
+    // when the owner moved the buds from the tablet, and about 4 s of flanging were heard). While the buds are connected
+    // with no audio and the Classic link is up, the slow log check is done ahead of time and kept while the link
+    // stays up, and a playback callback starts the check the moment audio starts.
+    private var preparedHeldAt = 0L                 // elapsedRealtime of the last log check, 0 = none
+    private var preparedHeld = false                // that check found the app's RFCOMM connection open
+    private var classicUpSince = 0L                 // elapsedRealtime since the Classic link was seen up continuously
+    private var classicUpSinceWall = 0L             // the same moment in wall clock time, for the log search
+    @Volatile private var playbackAt = 0L           // elapsedRealtime of the last playback start the callback saw
+    @Volatile private var fastPending = false       // a fast check is scheduled on the worker
     private val markLock = Object()
     @Volatile private var markedUser: Int? = null   // user in which we set the stopped mark, until it is cleared
     private val uidCache = HashMap<String, Int>()   // package name -> uid in the current user
@@ -293,6 +333,54 @@ object Helper {
             if (args.firstOrNull() == "test-log-reader") { testLogReader(); System.exit(0) }
             if (args.firstOrNull() == "test-le-state") { testLeState(); System.exit(0) }
             if (args.firstOrNull() == "test-audio") { testAudio(); System.exit(0) }
+            if (args.firstOrNull() == "test-quiet-timing") {
+                Looper.prepareMainLooper()
+                try { Class.forName("android.app.ActivityThread").getMethod("initializeMainlineModules").invoke(null) } catch (_: Throwable) {}
+                println("adapter: way ${shellAdapter()}")
+                val d = adapter.bondedDevices.firstOrNull { isPixelBuds(it) }
+                val uid = uidOf(PIXEL_BUDS_APP)
+                if (d == null || uid == null) { println("no Pixel Buds or no Pixel Buds app"); System.exit(0) }
+                fun <T> timed(name: String, f: () -> T): T { val t0 = SystemClock.uptimeMillis(); val r = f(); println("$name: $r in ${SystemClock.uptimeMillis() - t0} ms"); return r }
+                timed("classic link up") { classicUp(d!!) }
+                timed("app state over binder") { try { val am = Class.forName("android.app.ActivityManager").getMethod("getService").invoke(null)!!
+                    am.javaClass.getMethod("getUidProcessState", Int::class.javaPrimitiveType, String::class.java).invoke(am, uid!!, "com.android.shell") } catch (e: Throwable) { "failed: ${e.cause ?: e}" } }
+                timed("app state with cmd") { runBounded(listOf("/system/bin/cmd", "activity", "get-uid-state", "$uid"), 4096, 5_000).text.trim() }
+                timed("app holds RFCOMM (log check)") { rfcommHeld(d!!, uid!!) }
+                timed("app holds RFCOMM (last 5 minutes only)") { rfcommHeld(d!!, uid!!, System.currentTimeMillis() - 300_000) }
+                timed("audio route") { audioRoute(d!!) }
+                // Subscribe to playback changes for 8 s on a worker thread, print what arrives, then unsubscribe.
+                val th = HandlerThread("budsfix-test").apply { start() }
+                val h = Handler(th.looper)
+                val am = context?.getSystemService(Context.AUDIO_SERVICE) as android.media.AudioManager?
+                val cb = object : android.media.AudioManager.AudioPlaybackCallback() {
+                    override fun onPlaybackConfigChanged(configs: MutableList<android.media.AudioPlaybackConfiguration>?) {
+                        println("playback change: ${configs?.size ?: 0} players at ${SystemClock.uptimeMillis()}")
+                    }
+                }
+                timed("subscribe to playback changes") { try { am?.registerAudioPlaybackCallback(cb, h); am != null } catch (e: Throwable) { "failed: $e" } }
+                SystemClock.sleep(8_000)
+                timed("unsubscribe") { try { am?.unregisterAudioPlaybackCallback(cb); true } catch (e: Throwable) { "failed: $e" } }
+                System.out.flush(); System.exit(0)
+            }
+            if (args.firstOrNull() == "test-vantage-links") {
+                Looper.prepareMainLooper()
+                try { Class.forName("android.app.ActivityThread").getMethod("initializeMainlineModules").invoke(null) } catch (_: Throwable) {}
+                println("adapter: way ${shellAdapter()}")
+                val bm = context?.getSystemService(Context.BLUETOOTH_SERVICE) as android.bluetooth.BluetoothManager?
+                val t0 = SystemClock.uptimeMillis()
+                val connected = try { bm?.getConnectedDevices(7) } catch (e: Throwable) { println("getConnectedDevices failed: $e"); null }
+                println("LE (GATT) connected devices: ${connected?.size} in ${SystemClock.uptimeMillis() - t0} ms")
+                connected?.forEach { println("  ..${it.address.takeLast(5)} bonded=${it.bondState == BluetoothDevice.BOND_BONDED} pixelBuds=${isPixelBuds(it)}") }
+                val t1 = SystemClock.uptimeMillis()
+                val r = runBounded(listOf("/system/bin/dumpsys", "bluetooth_manager"), BT_DUMP_CAP_BYTES, LOG_DEADLINE_MS)
+                println("Bluetooth report: ${r.text.length} chars, ended by ${r.ended}, in ${SystemClock.uptimeMillis() - t1} ms")
+                connected?.filter { it.bondState != BluetoothDevice.BOND_BONDED }?.forEach { d ->
+                    val tail = d.address.takeLast(5).lowercase(Locale.US)
+                    val line = r.text.lineSequence().filter { it.contains("stack::gatt") && it.contains("xx:xx:xx:xx:$tail, BT_TRANSPORT_LE, state:") }.lastOrNull()
+                    println("  ..${d.address.takeLast(5)} last record: ${line?.substringAfter("stack::gatt")?.trim()?.take(160)}")
+                }
+                System.out.flush(); System.exit(0)
+            }
             if (args.firstOrNull() == "test-mark") {
                 Looper.prepareMainLooper()
                 val uid = uidOf(PIXEL_BUDS_APP)
@@ -343,6 +431,7 @@ object Helper {
         checkPermission()
         worker.post(::rescan)
         worker.postDelayed(::guard, GUARD_IDLE_EVERY_MS)
+        worker.post { registerPlaybackWatch() }
         Looper.loop()
     }
 
@@ -514,6 +603,7 @@ object Helper {
                 for (a in gone) { watched.remove(a); healthRemove("buds-$a"); log("$a is no longer paired") }
                 maybeRearm()
                 keepWirelessDebugging()
+                vantageLinkCheck()
                 if (!firstCheckDone) {
                     firstCheckDone = true
                     val problems = synchronized(this) { health.values.count { it.first == "attention" } }
@@ -667,6 +757,7 @@ object Helper {
                     val route = audioRoute(w.device)
                     val playing = route != null
                     if (route == "le" && !NO_QUIET_FILE.exists()) quietClassic(w.device)
+                    else if (route == null && !NO_QUIET_FILE.exists()) prepareQuiet(w.device)
                     // The buds broadcast "unknown" while idle too (2026-11-12 01:44:32, no audio since 01:39:44), so
                     // the guard protects whenever they are connected here and out of the case; it still knocks only
                     // when their last report is KNOCK_AFTER_MS old (they often report by themselves).
@@ -731,18 +822,18 @@ object Helper {
         } catch (_: Throwable) { return }
         if (!classicUp) return
         val uid = uidOf(PIXEL_BUDS_APP) ?: return
-        val state = runBounded(listOf("/system/bin/cmd", "activity", "get-uid-state", "$uid"), 4096, 5_000).text.trim()
-        val code = state.substringBefore(' ').toIntOrNull() ?: return
+        val code = uidStateCode(uid) ?: return
+        val state = "$code (${procStateName(code)})"
         if (code <= 5 || code == 12) { quietCheckAfter = now + 15_000; return } // in use: on screen or updating
         // Only if the app really holds a connection to the buds (its newest RFCOMM line in the Bluetooth log says
         // connected). If the log no longer has a line, the Classic link being up with the app in the background is
         // the established cause (nothing else here opens Classic to the buds: Classic audio is off for them).
-        val tail = d.address.takeLast(5).lowercase(Locale.US)
-        val lr = runBounded(listOf("/system/bin/logcat", "-d", "-b", "main,system", "-e",
-            "RFCOMM socket connections for device: [0-9a-fx:]*$tail, scn: [0-9]+, app_uid: $uid"), LOG_CAP_BYTES, LOG_DEADLINE_MS)
-        if (lr.ended != "done") { quietCheckAfter = now + 15_000; return }
-        val last = lr.text.lines().lastOrNull { it.contains("app_uid: $uid") }
-        if (last != null && !last.contains("connected to RFCOMM")) { quietCheckAfter = now + 15_000; return }
+        // A check prepared while the link has stayed up since is used as it is (see prepareQuiet).
+        val nowEl = SystemClock.elapsedRealtime()
+        val prepared = preparedHeldAt > 0 && classicUpSince > 0 && preparedHeldAt >= classicUpSince && nowEl - preparedHeldAt < PREPARED_VALID_MS
+        val held = if (prepared) preparedHeld else rfcommHeld(d, uid)
+        if (held == false) { quietCheckAfter = now + 15_000; return }
+        if (held == null) { quietCheckAfter = now + 15_000; return }
         if (quietBusy) return
         val user = uid / 100_000
         if (isStopped(user) != false) {
@@ -753,8 +844,92 @@ object Helper {
         lastQuietAt = now
         quietBusy = true
         Thread({
-            try { markAndStop(d, user, state) } catch (e: Throwable) { log("flanging fix failed: $e") } finally { quietBusy = false }
+            val since = playbackAt
+            val note = if (since > 0 && nowEl - since < 10_000) "; acted ${nowEl - since} ms after playback started" else ""
+            try { markAndStop(d, user, state + note + if (prepared) "; prepared check" else "") } catch (e: Throwable) { log("flanging fix failed: $e") } finally { quietBusy = false }
         }, "budsfix-quiet").apply { isDaemon = true; start() }
+    }
+
+    /**
+     * True if the Pixel Buds app's newest RFCOMM line for the buds in the Bluetooth log says connected (bounded read).
+     * With [sinceWall], only lines from then on are read: a whole-log search took about 4 s (measured 2026-11-25).
+     */
+    private fun rfcommHeld(d: BluetoothDevice, uid: Int, sinceWall: Long = 0L): Boolean? {
+        val tail = d.address.takeLast(5).lowercase(Locale.US)
+        val from = if (sinceWall > 0) listOf("-T", String.format(Locale.US, "%.3f", sinceWall / 1000.0)) else emptyList()
+        val lr = runBounded(listOf("/system/bin/logcat", "-d", "-b", "main,system", "-v", "epoch") + from + listOf("-e",
+            "RFCOMM socket connections for device: [0-9a-fx:]*$tail, scn: [0-9]+, app_uid: $uid"), LOG_CAP_BYTES, LOG_DEADLINE_MS)
+        if (lr.ended != "done") return null
+        val last = lr.text.lines().lastOrNull { it.contains("app_uid: $uid") } ?: return true
+        return last.contains("connected to RFCOMM")
+    }
+
+    /**
+     * Runs on the guard tick while the buds are connected with no audio: notes since when the Classic link is up and
+     * does the slow log check ahead of time, at most once per PREPARED_VALID_MS while the link stays up.
+     */
+    private fun prepareQuiet(d: BluetoothDevice) {
+        val nowEl = SystemClock.elapsedRealtime()
+        if (classicUp(d) != true) { classicUpSince = 0L; classicUpSinceWall = 0L; preparedHeldAt = 0L; return }
+        if (classicUpSince == 0L) { classicUpSince = nowEl; classicUpSinceWall = System.currentTimeMillis() }
+        if (preparedHeldAt >= classicUpSince && nowEl - preparedHeldAt < PREPARED_VALID_MS - 20_000) return
+        val uid = uidOf(PIXEL_BUDS_APP) ?: return
+        // The app opens its RFCOMM connection as the link comes up, so a minute before the link was first seen up is
+        // early enough. If no line is found there, rfcommHeld treats the app as the holder (Classic audio is off).
+        val held = rfcommHeld(d, uid, classicUpSinceWall - 60_000) ?: return
+        preparedHeld = held
+        preparedHeldAt = SystemClock.elapsedRealtime()
+    }
+
+    /** The app's process state from the activity manager over binder; `cmd activity get-uid-state` if that fails. */
+    private fun uidStateCode(uid: Int): Int? {
+        try {
+            val am = Class.forName("android.app.ActivityManager").getMethod("getService").invoke(null)!!
+            val code = am.javaClass.getMethod("getUidProcessState", Int::class.javaPrimitiveType, String::class.java)
+                .invoke(am, uid, "com.android.shell") as Int
+            if (code in 0..20) return code
+        } catch (_: Throwable) {}
+        val state = runBounded(listOf("/system/bin/cmd", "activity", "get-uid-state", "$uid"), 4096, 5_000).text.trim()
+        return state.substringBefore(' ').toIntOrNull()
+    }
+
+    private fun procStateName(code: Int): String = when (code) {
+        0 -> "PERSISTENT"; 1 -> "PERSISTENT_UI"; 2 -> "TOP"; 3 -> "BOUND_TOP"; 4 -> "FOREGROUND_SERVICE"
+        5 -> "BOUND_FOREGROUND_SERVICE"; 6 -> "IMPORTANT_FOREGROUND"; 7 -> "IMPORTANT_BACKGROUND"; 8 -> "TRANSIENT_BACKGROUND"
+        9 -> "BACKUP"; 10 -> "SERVICE"; 11 -> "RECEIVER"; 12 -> "TOP_SLEEPING"; 13 -> "HEAVY_WEIGHT"; 14 -> "HOME"
+        15 -> "LAST_ACTIVITY"; 16 -> "CACHED_ACTIVITY"; 17 -> "CACHED_ACTIVITY_CLIENT"; 18 -> "CACHED_RECENT"
+        19 -> "CACHED_EMPTY"; 20 -> "NONEXISTENT"; else -> "unknown"
+    }
+
+    /**
+     * Playback callback: when audio starts anywhere, check at once (instead of at the next 4 s tick) whether it
+     * goes to the buds over LE Audio while the app holds the Classic link, retrying for FAST_WINDOW_MS while the
+     * route settles. Only on the worker thread; one pending check at a time.
+     */
+    private fun registerPlaybackWatch() {
+        try {
+            val am = context?.getSystemService(Context.AUDIO_SERVICE) as android.media.AudioManager? ?: return
+            am.registerAudioPlaybackCallback(object : android.media.AudioManager.AudioPlaybackCallback() {
+                override fun onPlaybackConfigChanged(configs: MutableList<android.media.AudioPlaybackConfiguration>?) {
+                    if (fastPending || NO_QUIET_FILE.exists()) return
+                    fastPending = true
+                    playbackAt = SystemClock.elapsedRealtime()
+                    val until = playbackAt + FAST_WINDOW_MS
+                    fun step() {
+                        try {
+                            val w = watched.values.firstOrNull { isPixelBuds(it.device) }
+                            if (w == null || !connected(w.device)) { fastPending = false; return }
+                            if (audioRoute(w.device) == "le") { fastPending = false; quietClassic(w.device); return }
+                            if (SystemClock.elapsedRealtime() < until) worker.postDelayed({ step() }, FAST_STEP_MS) else fastPending = false
+                        } catch (e: Throwable) { fastPending = false; log("playback check failed: $e") }
+                    }
+                    worker.post { step() }
+                }
+            }, worker)
+            health("playback-watch", "ok", "watching audio playback so the flanging fix reacts at once")
+        } catch (e: Throwable) {
+            health("playback-watch", "attention", "could not watch audio playback ($e); the flanging fix reacts within 4 s instead")
+        }
     }
 
     private fun classicUp(d: BluetoothDevice): Boolean? = try {
@@ -1058,6 +1233,53 @@ object Helper {
      * AdbDebuggingManager), never when the person switched it off, only once Wi-Fi is connected again, and at
      * most 3 times an hour.
      */
+    /** Runs from the 30 s check; see VANTAGE_ACT_FILE. Cheap unless an unpaired LE link has been open for minutes. */
+    private fun vantageLinkCheck() {
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastVantageCheck < VANTAGE_CHECK_EVERY_MS || NO_VANTAGE_CHECK_FILE.exists()) return
+        lastVantageCheck = now
+        try {
+            val bm = context?.getSystemService(Context.BLUETOOTH_SERVICE) as android.bluetooth.BluetoothManager? ?: return
+            val connected = call { bm.getConnectedDevices(7 /* GATT */) } ?: return
+            val unpaired = connected.filter { it.bondState != BluetoothDevice.BOND_BONDED && !isPixelBuds(it) }
+            leFirstSeen.keys.retainAll(unpaired.map { it.address }.toSet())
+            vantageLogged.keys.retainAll(unpaired.map { it.address }.toSet())
+            for (d in unpaired) leFirstSeen.putIfAbsent(d.address, now)
+            val old = unpaired.filter { now - (leFirstSeen[it.address] ?: now) >= VANTAGE_LINK_MIN_AGE_MS }
+            if (old.isEmpty() || now - lastBtDump < VANTAGE_DUMP_MIN_GAP_MS) return
+            lastBtDump = now
+            val r = runBounded(listOf("/system/bin/dumpsys", "bluetooth_manager"), BT_DUMP_CAP_BYTES, LOG_DEADLINE_MS)
+            if (r.ended != "done") { log("Vantage link check: the Bluetooth report ended by ${r.ended}; skipped"); return }
+            val tz = java.util.TimeZone.getDefault()
+            val fmt = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US).apply { timeZone = tz }
+            for (d in old) {
+                val tail = d.address.takeLast(5).lowercase(Locale.US)
+                val line = r.text.lineSequence().filter { it.contains("stack::gatt") && it.contains("xx:xx:xx:xx:$tail, BT_TRANSPORT_LE, state:") }
+                    .lastOrNull() ?: continue
+                if (!line.contains("state: GATT_CH_OPEN") || !line.contains("ACL holders app_id:")) continue
+                val holders = Regex("([A-Za-z0-9_.\\[\\]]+) \\((\\d+)\\)").findAll(line.substringAfter("ACL holders app_id:")).map { it.groupValues[1] }.toList()
+                if (holders.isEmpty() || holders.any { it != VANTAGE_PKG }) continue
+                val stamp = Regex("(\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}\\.\\d{3})").find(line)?.groupValues?.get(1) ?: continue
+                val since = try { fmt.parse(stamp)?.time } catch (_: Throwable) { null } ?: continue
+                val heldMs = System.currentTimeMillis() - since
+                if (heldMs < VANTAGE_ONLY_MIN_MS) continue
+                val who = "an unpaired LE device (..${d.address.takeLast(5)})"
+                if (!VANTAGE_ACT_FILE.exists()) {
+                    if (now - (vantageLogged[d.address] ?: 0L) >= 10 * 60_000L) {
+                        vantageLogged[d.address] = now
+                        log("Vantage link check (log only): would close the link to $who, held only by Lenovo Vantage for ${heldMs / 1000} s")
+                    }
+                    continue
+                }
+                val code = try { BluetoothDevice::class.java.getMethod("disconnectAcl", Int::class.javaPrimitiveType).invoke(d, 2 /* LE */) } catch (e: Throwable) { "failed: ${e.cause ?: e}" }
+                log("Vantage link check: closed the link to $who, held only by Lenovo Vantage for ${heldMs / 1000} s (request $code)")
+                health("vantage-links", "ok", "closed a link held only by Lenovo Vantage (${now()})")
+            }
+        } catch (e: Throwable) {
+            log("Vantage link check failed: $e")
+        }
+    }
+
     private fun keepWirelessDebugging() {
         if (!KEEP_WD_FILE.exists()) return
         try {

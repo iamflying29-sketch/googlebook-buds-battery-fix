@@ -15,7 +15,13 @@ showing left, right and case.
 On my Googlebook, LE Audio sometimes sounded flanged, with the left and right earbuds fading in and
 out, while the Pixel Buds app kept a Classic Bluetooth connection to the earbuds open in the
 background. While audio plays over LE Audio, Buds Battery Fix now closes that idle Classic connection
-with Android's regular stop of the app, and the app reconnects as usual when I open it.
+with Android's regular stop of the app, the moment the audio starts, and the app reconnects as usual
+when I open it.
+
+It also keeps the shared Bluetooth radio free of links nobody uses. Lenovo Vantage attaches itself to
+almost every Bluetooth LE device that connects and keeps the link open after the app that opened it has
+let go. When only Lenovo Vantage holds such a link to a device that is not paired, Buds Battery Fix
+closes it. Lenovo Vantage keeps working, and paired devices are never touched.
 
 It also makes sure my Pixel Buds keep connecting by themselves over LE Audio after a restart. On my
 Googlebook, Bluetooth's start at boot can take the earbuds off LE Audio's auto-connect list, so they
@@ -54,7 +60,11 @@ Android app starts it again after every restart.
   does nothing.
 * While audio plays to the Pixel Buds over LE Audio and the Pixel Buds app holds a Classic Bluetooth
   connection to them in the background, it stops that app with Android's regular stop and closes the
-  idle Classic link. It never does this while the app is on screen or updating firmware.
+  idle Classic link. It reacts the moment audio starts playing. It never does this while the app is on
+  screen or updating firmware.
+* It closes Bluetooth LE links to devices that are not paired when only Lenovo Vantage has held them
+  for at least a minute and no other app uses them. Out of the box it only logs which links it would
+  close; a switch file turns the closing on.
 * On a device where I switch it on, it turns Wireless debugging back on when Android turned it off
   because Wi-Fi dropped for a moment.
 * Once after every Bluetooth start, it looks in Bluetooth's own log to see whether the Pixel Buds are
@@ -149,6 +159,35 @@ second. That is
 why simply stopping the app does not help: the earbuds close the idle Classic link about 4 seconds
 later, that event wakes the app, and it reconnects.
 
+### Bluetooth itself crashed once
+
+On November 25, 2026 at 05:15, while I was listening over LE Audio, Bluetooth on my Googlebook stopped
+and restarted three times within ten seconds, and my earbuds dropped for about 20 seconds before they
+reconnected by themselves. Android's crash report names the cause: the Bluetooth chip itself reported
+"Hardware Error Event with code 0x0a". The chip is Intel's Bluetooth core inside the Panther Lake
+processor, and it shares one radio with Wi-Fi. Intel has not published what code 0x0a means. An Intel
+Linux kernel commit (daabd276) shows the same code in a firmware exception and blames bursts of events
+from the chip. At that moment the radio was busy with my LE Audio stream, constant Bluetooth scanning
+and a Bluetooth LE link to my phone, and a cloud gaming app had gone fullscreen eight minutes earlier. I could not prove which of
+these set the chip off, because the detailed logs from that minute had already rolled over. So I removed
+the Bluetooth load that serves no purpose, as described in the next section.
+
+### Links nobody used kept the Bluetooth radio busy
+
+Two things kept extra Bluetooth LE links open next to my LE Audio stream:
+
+* **My phone's link.** Google's cross-device features talk to my Samsung phone over Wi-Fi when the
+  laptop can reach it, and over Bluetooth LE when it cannot. My phone was on a different Wi-Fi network,
+  so on November 25 the laptop tried to move that link to Wi-Fi 141 times between 16:57 and 22:26,
+  negotiating each attempt over Bluetooth, and every attempt failed. The link stayed on Bluetooth LE and
+  was renewed about every 10 minutes. Once my phone was back on the laptop's Wi-Fi network, the link
+  moved to Wi-Fi by itself.
+* **Lenovo Vantage.** Android's Bluetooth log shows Lenovo Vantage attaching its own connection to
+  almost every Bluetooth LE device right after it connects, including my earbuds and my phone. It asks
+  for high connection priority and searches the device's services, the link switches to the 2M radio
+  mode right after, and Lenovo Vantage keeps the link open after the app that opened it has let go. At 23:55 that night it was the only app holding two LE
+  links to my phone, after Google's cross-device service had already moved to Wi-Fi.
+
 ### Wireless debugging switched itself off on my Tab P12
 
 Wireless debugging on my Tab P12 turned off by itself without a restart. Android's log showed
@@ -231,9 +270,13 @@ fix corrects the widget and the settings at the same moment.
 Android never delivers events like "link closed" to an app that carries its "stopped" mark. A
 force-stop sets that mark, but it also cancels the app's scheduled jobs and alarms and removes its
 notifications, which I did not want. The adb shell user may set only the mark, without any of the
-rest. So every few seconds while audio plays to the Pixel Buds over LE Audio, the helper checks
-whether the Classic link to them is up, whether the Pixel Buds app is only in the background, and
-whether Bluetooth's log shows that app's Classic connection as open. If all of that is true, it:
+rest. The moment audio starts playing (Android tells the helper through its audio playback callback),
+and every 4 seconds while audio plays to the Pixel Buds over LE Audio, the helper checks whether the
+Classic link to them is up, whether the Pixel Buds app is only in the background, and whether
+Bluetooth's log shows that app's Classic connection as open. The log check is the slow part, so the
+helper does it ahead of time while the earbuds are connected with no audio, reading only the log lines
+from about the time the Classic link came up, and keeps the result while the link stays up. If all of
+that is true, it:
 
 1. sets only the stopped mark on the Pixel Buds app;
 2. stops the app with Android's regular stop, which ends its processes but keeps its jobs, alarms and
@@ -242,8 +285,9 @@ whether Bluetooth's log shows that app's Classic connection as open. If all of t
    Classic transport only, so LE Audio keeps playing;
 4. clears the mark 150 milliseconds after the link reads closed.
 
-The mark lasted 612 milliseconds in my test, and a watchdog clears it after 3 seconds at the most if
-anything stalls. If the helper ever stops while the mark is set, it clears the mark at its next start.
+In my last test it acted 3 milliseconds after playback started, the Classic link was closed 147
+milliseconds later, and the mark lasted 299 milliseconds. A watchdog clears the mark after 3 seconds at
+the most if anything stalls. If the helper ever stops while the mark is set, it clears the mark at its next start.
 It acts at most every 3 minutes. It never acts while the app is on screen or runs a foreground service,
 such as a firmware update. The app stays off Classic until I open it, Bluetooth restarts, or the
 earbuds connect or disconnect again, for example from the case. Then it reconnects as usual, and the
@@ -251,6 +295,26 @@ fix acts again during the next LE Audio playback.
 
 On my Googlebook's Bluetooth service, `disconnectAcl` reports an error code even when it does close
 the link, so the helper ignores the code and waits until the link actually reads closed.
+
+### Closing Bluetooth links that only Lenovo Vantage holds
+
+Every minute the helper asks Android which devices are connected over Bluetooth LE, which takes about a
+millisecond. Only when a device that is not paired has been connected for at least 2 minutes does it
+read the Bluetooth service's report, at most once every 2 minutes, with a 10 second deadline and a
+4 MB cap. That report lists, for every LE link, which apps hold it. When the only holder of a link has
+been Lenovo Vantage for at least a minute, the helper closes that link with `disconnectAcl` on the LE
+transport.
+
+It never touches paired devices, so my earbuds and paired Lenovo accessories, such as a mouse, stay
+connected. It never touches a link that any other app holds, so Google's own features keep their links.
+Lenovo Vantage keeps its permissions and keeps working. When links it held closed on November 25, it did
+not try to reconnect.
+
+Out of the box this check only writes to the log which links it would close. The switch file
+`close-vantage-only-links` turns the closing on, and `no-vantage-link-check` turns the check off.
+
+If you use Google's cross-device features with a phone, keep the phone on the same Wi-Fi network as the
+laptop. Then those features use Wi-Fi instead of a Bluetooth LE link.
 
 ### Keeping Wireless debugging on, on the Tab P12
 
@@ -380,6 +444,17 @@ shows a notification.
   helper had
   trusted `disconnectAcl`'s error code, cleared the mark after 18 milliseconds, and the app woke up and
   reconnected, which is why it now waits for the link to read closed.
+* **The instant reaction:** on November 26 at 00:04, I moved my earbuds from my Tab P12 to my
+  Googlebook while they were in my ears and started audio. The helper acted 3 milliseconds after
+  playback started, the Classic link was closed 147 milliseconds later, the stopped mark lasted 299
+  milliseconds, and the link was still closed 20 seconds later. I heard no flanging. Before this change
+  the helper looked only every 4 seconds, and on November 25 I had heard about 4 seconds of flanging in
+  the same situation.
+* **Links held only by Lenovo Vantage:** on November 26 at 00:01, in log-only mode, the helper reported
+  two LE links to my phone held only by Lenovo Vantage. After I turned the closing on, it closed both at
+  00:05:36, after Lenovo Vantage had held them alone for 607 and 645 seconds. Lenovo Vantage kept
+  running in the same process without an error, nothing reconnected, Bluetooth stayed on, and my
+  earbuds stayed connected over LE Audio.
 * **Wireless debugging on my Tab P12:** on November 11 at 21:56, Android turned Wireless debugging off
   after a Wi-Fi drop, and the helper switched it back on within the same minute.
 * **The self-check and the warning:** on my Googlebook every check passed. I added a test line marked
@@ -538,6 +613,7 @@ pop-up guard: knocked (audio is playing, last report 96 s ago): opened LE channe
 pop-up guard: Play services got the buds' report 7.3 s after the knock
 flanging fix: audio plays over LE Audio while the Pixel Buds app held the Classic link in the background (6 (IMPORTANT_FOREGROUND)); regular stop done; Classic link close requested (code 2147483647), closed after 459 ms; stopped mark set for 612 ms
 flanging fix: 20 s later the Classic link is still closed
+Vantage link check: closed the link to an unpaired LE device (..DC:3E), held only by Lenovo Vantage for 607 s (request 2147483647)
 ```
 
 At every start the log also says `self-check: all checks passed`, or how many items need attention,
@@ -564,6 +640,9 @@ These empty files in `/data/local/tmp/budsfix` switch single parts on or off. Cr
 * `knock-rfcomm` makes the pop-up guard knock over RFCOMM. Use it on a device whose Play services
   uses the Classic form of the Message Stream, like my Tab P12 with Android 15.
 * `keep-wireless-debugging` switches the Wireless debugging keeper on.
+* `close-vantage-only-links` lets the Lenovo Vantage check close the links it finds. Without it, the
+  check only logs them.
+* `no-vantage-link-check` switches the Lenovo Vantage check off.
 
 ## Updating
 
@@ -573,7 +652,7 @@ and restarts the helper with the new code. I tested this on my Googlebook.
 
 ### Testing it yourself
 
-The helper has six test runs. Each one runs by hand, exits by itself, and leaves the running fix
+The helper has eight test runs. Each one runs by hand, exits by itself, and leaves the running fix
 alone. Copy the app to the device first, then run them from `/data/local/tmp/budsfix`:
 
 ```bash
@@ -584,6 +663,8 @@ adb shell 'cd /data/local/tmp/budsfix && timeout 100 app_process -cp helper-test
 adb shell 'cd /data/local/tmp/budsfix && timeout 15 app_process -cp helper-test.apk / local.budsfix.Helper test-audio'
 adb shell 'cd /data/local/tmp/budsfix && timeout 45 app_process -cp helper-test.apk / local.budsfix.Helper test-knock'
 adb shell 'cd /data/local/tmp/budsfix && timeout 20 app_process -cp helper-test.apk / local.budsfix.Helper test-mark'
+adb shell 'cd /data/local/tmp/budsfix && timeout 40 app_process -cp helper-test.apk / local.budsfix.Helper test-quiet-timing'
+adb shell 'cd /data/local/tmp/budsfix && timeout 30 app_process -cp helper-test.apk / local.budsfix.Helper test-vantage-links'
 ```
 
 * `test-log-reader` checks the log reader's three endings: finished, stopped at the size cap and
@@ -599,6 +680,10 @@ adb shell 'cd /data/local/tmp/budsfix && timeout 20 app_process -cp helper-test.
   the earbuds' report within 20 seconds. It writes its self-check results to `test-health.txt`.
 * `test-mark` changes nothing. It prints whether the Pixel Buds app carries Android's stopped mark and
   whether the three Android calls the Classic link fix needs are present.
+* `test-quiet-timing` changes nothing. It times each check of the Classic link fix and listens to audio
+  playback changes for 8 seconds.
+* `test-vantage-links` changes nothing. It lists the connected LE devices and, for each one that is not
+  paired, the apps that hold its link.
 
 ## Uninstalling
 
@@ -641,6 +726,9 @@ with `adb shell rm -r /data/local/tmp/budsfix`.
   app, after a Bluetooth restart, and after the earbuds connect again. The fix closes it again during
   the next LE Audio playback, at most every 3 minutes. If the log says "open again" after each try,
   the helper waits 10 minutes before the next one.
+* **Your phone's link runs over Bluetooth LE instead of Wi-Fi.** Google's cross-device features use
+  Bluetooth LE only when the laptop cannot reach the phone over Wi-Fi. Put the phone on the same Wi-Fi
+  network as the laptop.
 * **The earbuds still did not connect by themselves after a restart.** Look for the "LE Audio after a
   Bluetooth start" line in the log. If it is missing, the helper had not yet seen that Bluetooth start.
 
@@ -660,9 +748,13 @@ with `adb shell rm -r /data/local/tmp/budsfix`.
     612 milliseconds in my test and never more than 3 seconds, Android's regular stop of that app,
     and closing the earbuds' idle
     Classic link, never the LE link;
-  * the Wireless debugging keeper, only where its switch file exists.
+  * the Wireless debugging keeper, only where its switch file exists;
+  * closing Bluetooth LE links to devices that are not paired, only when Lenovo Vantage alone has held
+    them for at least a minute, and only where its switch file exists.
 * It reads Bluetooth's log and Play services' log only for these steps, always with a deadline and a
-  size cap, and it reads the active notifications only to find the text of Google's battery pop-up.
+  size cap, and it reads the active notifications only to find the text of Google's battery pop-up. It
+  reads the Bluetooth service's report only when a device that is not paired has been connected over LE
+  for at least 2 minutes, at most once every 2 minutes, with a 10 second deadline and a 4 MB cap.
 * Besides its monthly log, it rewrites only its own small state files in `/data/local/tmp/budsfix`:
   `health.txt`, `versions.txt`, `le-audio-rearm.txt`, `last-real.txt`, `stream-channel.txt` and
   `stopped-mark.txt`. The evidence records go to `evidence/`, one file per moment, at most one a
@@ -695,6 +787,12 @@ with `adb shell rm -r /data/local/tmp/budsfix`.
   `disconnectAcl` call exists in Android 17; on older Android versions the fix cannot close the link.
 * I cannot prove with a single test that the Classic link causes the flanging, because the flanging
   comes and goes. I have not heard it with the fix running.
+* The Lenovo Vantage check relies on the package name `com.lenovo.vantage` and on the wording of the
+  Bluetooth service's report about who holds each LE link. If an update changes that wording, the check
+  finds nothing and closes nothing.
+* I have not proven what made the Bluetooth chip crash on November 25. Removing unused links lowers
+  the load on the radio, but only a newer Intel firmware, which comes with GooglebookOS updates, can
+  fix the chip itself.
 * The helper puts back the latest real reading, which was a median of about 2 minutes old at the bad
   moments in my 11 days of data, because that is when the earbuds last reported. It never puts back a
   reading that is more than 10 minutes old, unless the earbuds stayed connected the whole time.
@@ -719,8 +817,9 @@ with `adb shell rm -r /data/local/tmp/budsfix`.
 
 * `app/` is the Buds Battery Fix app:
   * `src/kotlin/local/budsfix/Helper.kt` is the helper that watches and corrects the stored values,
-    keeps Google's pop-up right, keeps the Classic link quiet during LE Audio, does the LE Audio step,
-    keeps Wireless debugging on where asked, records evidence and runs the self-check;
+    keeps Google's pop-up right, keeps the Classic link quiet during LE Audio, closes links only Lenovo
+    Vantage holds, does the LE Audio step, keeps Wireless debugging on where asked, records evidence and
+    runs the self-check;
   * `Fixer.kt` installs the supervisor script and keeps the fix running;
   * `Adb.kt` and `AdbClient.kt` are the app's own connection to the device's Wireless debugging;
   * `EnsureJob.kt` and `Receivers.kt` are the checks at every restart and every 15 minutes, and the

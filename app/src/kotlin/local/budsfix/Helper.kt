@@ -220,6 +220,8 @@ object Helper {
      * helper start (a Bluetooth restart restarts the helper) and every BT_CRASH_CHECK_EVERY_MS, the helper compares
      * that count with the one it saved; when it grew, it saves the Bluetooth manager report and the system log from
      * BT_CRASH_LOG_BEFORE_MS before the first new crash into BT_CRASH_DIR. Read only, bounded, never deletes.
+     * Records are saved compressed with gzip (a 12 MB record became 0.9 MB, measured 2026-12-14): ten uncompressed
+     * records had filled the old 100 MB limit by 2026-12-12, so the crash of 2026-12-13 was not saved.
      */
     private val BT_CRASH_DIR = File("$DIR/bt-crashes")
     private val BT_CRASH_SEEN_FILE = File("$DIR/bt-crash-seen.txt")
@@ -227,7 +229,7 @@ object Helper {
     private const val BT_CRASH_LOG_BEFORE_MS = 10 * 60_000L
     private const val BT_CRASH_LOG_CAP_BYTES = 12 * 1024 * 1024
     private const val BT_CRASH_LOG_DEADLINE_MS = 30_000L
-    private const val BT_CRASH_DIR_CAP_BYTES = 100L * 1024 * 1024
+    private const val BT_CRASH_DIR_CAP_BYTES = 200L * 1024 * 1024
     /** Play services' LE stream channel to the buds, saved as "address|channel" for when the log has rolled over. */
     private val PSM_FILE = File("$DIR/stream-channel.txt")
     /** Present to switch the guard off (nothing else is affected). */
@@ -493,6 +495,12 @@ object Helper {
                 val logs = runBounded(listOf("/system/bin/logcat", "-d", "-b", "main,system,crash", "-v", "threadtime",
                     "-T", String.format(Locale.US, "%.3f", since)), BT_CRASH_LOG_CAP_BYTES, BT_CRASH_LOG_DEADLINE_MS)
                 println("a record of the last ${BT_CRASH_LOG_BEFORE_MS / 60_000} minutes of log would hold ${logs.text.length} characters (ended by ${logs.ended}, ${SystemClock.uptimeMillis() - t1} ms); nothing written")
+                // The same compression the recorder uses, in memory only.
+                val t2 = SystemClock.uptimeMillis()
+                val packed = ByteArrayOutputStream()
+                java.util.zip.GZIPOutputStream(packed).bufferedWriter(Charsets.UTF_8).use { it.write(logs.text) }
+                val back = java.util.zip.GZIPInputStream(java.io.ByteArrayInputStream(packed.toByteArray())).bufferedReader(Charsets.UTF_8).use { it.readText() }
+                println("compressed it would take ${packed.size()} bytes (${SystemClock.uptimeMillis() - t2} ms); read back ${if (back == logs.text) "identical" else "DIFFERENT"}; folder limit ${BT_CRASH_DIR_CAP_BYTES / 1024 / 1024} MB")
                 System.out.flush(); System.exit(0)
             }
             if (args.firstOrNull() == "test-vantage-links") {
@@ -526,6 +534,18 @@ object Helper {
             }
             if (args.firstOrNull() == "test-knock") { HEALTH_FILE = File("$DIR/test-health.txt"); testKnock(); System.exit(0) }
             if (args.firstOrNull() == "test-popup-limit") { testPopupLimit(); System.exit(0) }
+            if (args.firstOrNull() == "test-stream-guard") {
+                // Runs only the stream guard for N seconds (default 45), logging to the terminal, then resumes the
+                // stream if it is suspended and exits. Uses the test health file.
+                HEALTH_FILE = File("$DIR/test-health.txt")
+                Looper.prepareMainLooper()
+                try { Class.forName("android.app.ActivityThread").getMethod("initializeMainlineModules").invoke(null) } catch (_: Throwable) {}
+                shellAdapter()
+                val secs = args.getOrNull(1)?.toLongOrNull() ?: 45L
+                context?.let { StreamGuard.start(it, adapter, ::log, ::health) } ?: run { println("no system context"); System.exit(1) }
+                Thread({ SystemClock.sleep(secs * 1000); StreamGuard.stopForTest(); log("test-stream-guard: done"); System.exit(0) }, "test-end").start()
+                Looper.loop()
+            }
             if (args.firstOrNull() == "test-imitate-unknown") { testImitateUnknown(); System.exit(0) }
             if (args.firstOrNull() == "test-rearm-force") {
                 testForce = true
@@ -561,6 +581,8 @@ object Helper {
         worker = Handler(thread.looper)
         startWatchdog()
         log("helper started (pid ${android.os.Process.myPid()}, Android ${android.os.Build.VERSION.RELEASE})")
+        context?.let { StreamGuard.start(it, adapter, ::log, ::health) }
+            ?: health("stream-guard", "attention", "the stream guard cannot start without a system context")
         healStoppedMark()
         checkVersions()
         checkPermission()
@@ -1446,9 +1468,9 @@ object Helper {
         val logs = runBounded(listOf("/system/bin/logcat", "-d", "-b", "main,system,crash", "-v", "threadtime",
             "-T", String.format(Locale.US, "%.3f", since)), BT_CRASH_LOG_CAP_BYTES, BT_CRASH_LOG_DEADLINE_MS)
         val stamp = SimpleDateFormat("yyyy-MM-dd/HHmmss", Locale.US).format(Date())
-        val f = File(BT_CRASH_DIR, "$stamp-bluetooth-crash.txt")
+        val f = File(BT_CRASH_DIR, "$stamp-bluetooth-crash.txt.gz")
         f.parentFile?.mkdirs()
-        f.bufferedWriter().use { w ->
+        java.util.zip.GZIPOutputStream(java.io.FileOutputStream(f)).bufferedWriter(Charsets.UTF_8).use { w ->
             w.write("Bluetooth crashed at: ${newTimes.joinToString()}\n")
             w.write("saved at ${now()} on ${android.os.Build.MODEL}, build ${android.os.Build.FINGERPRINT}\n")
             w.write("system log from ${BT_CRASH_LOG_BEFORE_MS / 60_000} minutes before the first crash (ended by ${logs.ended}, ${logs.text.length} characters):\n")

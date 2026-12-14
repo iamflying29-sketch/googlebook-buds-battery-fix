@@ -328,6 +328,32 @@ Out of the box this check only writes to the log which links it would close. The
 If you use Google's cross-device features with a phone, keep the phone on the same Wi-Fi network as the
 laptop. Then those features use Wi-Fi instead of a Bluetooth LE link.
 
+### Keeping Bluetooth from deadlocking when LE Audio stops
+
+Most of the Bluetooth crashes on my Googlebook were not the chip. Android's Bluetooth module (com.google.android.bt
+version 371899999, code from June 2026) deadlocks when an LE Audio device stops being the active device while the
+audio clock of its stream is still running: the thread that shuts the stream down holds a lock while it waits for
+the stream's worker thread, and the worker's last task needs that same lock. After 2 seconds Android aborts
+Bluetooth (`handler.cc:115 ClearAndWaitUntilStopped`). I found this crash 23 times in the crash reports from
+November 13 to December 13, with both my Pixel Buds and my Galaxy Buds 4. When audio was still flowing, 6 of 7 such
+moments in my saved logs crashed; when the stream had already stopped, none did. Google fixed this in its own code
+(commit 5cf98f216, merged June 26, 2026), but that fix is not in the module on my Googlebook.
+
+The helper's stream guard stops the audio clock before a link ends, with the same "LeAudioSuspended" switch Android
+uses during calls. With the clock stopped, the shutdown never needs that lock. It acts on these warnings:
+
+* **Link check:** while audio flows to an LE Audio device, the helper reads one small value from the earbuds every
+  250 ms. In my tests they answered within 24 to 110 ms. After 1 second without an answer it stops the clock;
+  Android only declares a silent link lost after 5 seconds.
+* **Disconnects the device starts itself:** Bluetooth's log shows the request about 20 ms before the link drops.
+* **The lid closing**, through the same device state callback Android's Bluetooth sleep code uses (on my Googlebook
+  only; my Tab P12 has no lid).
+* **A last net:** the moment a link to the active device ends.
+
+The stream is resumed as soon as the earbuds answer again or Android has finished its teardown, and always within
+8 seconds. The guard never connects or disconnects anything, so a manual disconnect stays disconnected, and a real
+drop reconnects by itself as before.
+
 ### Recording Bluetooth crashes
 
 When Bluetooth crashed on November 25, the system log from before the crash had already rolled over by
@@ -337,8 +363,10 @@ Bluetooth restart always causes, and every 10 minutes, the helper reads that lis
 service's report, with a 10 second deadline and a 4 MB cap, and compares its length with the number it
 saved before. When it grew, the helper saves the system log from 10 minutes before the first new crash,
 with a 12 MB cap and a 30 second deadline, together with the Bluetooth service's report, into
-`bt-crashes/`. It only reads and saves; it changes nothing on the device. A record is about 3 to 4 MB,
-and recording stops when the folder reaches 100 MB.
+`bt-crashes/`. It only reads and saves; it changes nothing on the device. Each record is compressed with
+gzip: my uncompressed records were 7 to 12 MB, and the same log compresses to under 1 MB. Recording
+stops when the folder reaches 200 MB. Until December 14 the records were not compressed and the limit
+was 100 MB, which ten records filled.
 
 ### Keeping Wireless debugging on, on the Tab P12
 
@@ -482,12 +510,18 @@ shows a notification.
   00:05:36, after Lenovo Vantage had held them alone for 607 and 645 seconds. Lenovo Vantage kept
   running in the same process without an error, nothing reconnected, Bluetooth stayed on, and my
   earbuds stayed connected over LE Audio.
+* **The stream guard:** on December 14, with my Pixel Buds in my ears and a quiet test tone playing, closing
+  the earbuds' LE link without the guard reproduced the exact crash. With the clock stopped first, 10 of 10 runs
+  shut down cleanly. With the guard installed, it saw a disconnect request coming, stopped the clock in 1.7 ms,
+  the link dropped about 20 ms later, Android's teardown finished cleanly, and the stream resumed 306 ms after it.
 * **The crash recorder:** a test run by hand read the Bluetooth manager's list of the three crashes of
   November 25, and read 10 minutes of system log, about 3.3 million characters, in 0.2 seconds, without
   writing anything. From November 26 to December 12 it saved ten real records on my Googlebook, until
   the folder passed its 100 MB limit. The first holds the chip's hardware error 0x0a. In the others that show
   the cause, Android's Bluetooth stack stopped itself because one of its own threads did not stop in
-  time (`handler.cc:115 ClearAndWaitUntilStopped`), which is a different problem from the chip.
+  time (`handler.cc:115 ClearAndWaitUntilStopped`), which is a different problem from the chip. On
+  December 14 the same test also compressed 10 minutes of log, about 4.7 million characters, to 0.4 MB
+  in 0.06 seconds and read it back identical.
 * **Wireless debugging on my Tab P12:** on November 11 at 21:56, Android turned Wireless debugging off
   after a Wi-Fi drop, and the helper switched it back on within the same minute.
 * **The self-check and the warning:** on my Googlebook every check passed. I added a test line marked
@@ -686,6 +720,8 @@ These empty files in `/data/local/tmp/budsfix` switch single parts on or off. Cr
 
 * `no-popup-guard` switches the pop-up guard off.
 * `no-classic-quiet` switches the Classic link fix off.
+* `no-stream-guard` switches the stream guard off. While the guard holds the stream suspended, the file
+  `stream-guard-suspended` reads 1, so a restarted helper resumes the stream first.
 * `knock-rfcomm` makes the pop-up guard knock over RFCOMM. Use it on a device whose Play services
   uses the Classic form of the Message Stream, like my Tab P12 with Android 15.
 * `keep-wireless-debugging` switches the Wireless debugging keeper on.
@@ -737,7 +773,8 @@ adb shell 'cd /data/local/tmp/budsfix && timeout 30 app_process -cp helper-test.
 * `test-vantage-links` changes nothing. It lists the connected LE devices and, for each one that is not
   paired, the apps that hold its link.
 * `test-bt-crash` changes nothing and writes nothing. It prints the Bluetooth crash times of this start
-  of the device and how large a record of the last 10 minutes of system log would be.
+  of the device and how large a record of the last 10 minutes of system log would be, before and after
+  compression, compressing it in memory only.
 * `test-popup-limit` changes nothing. It checks every case of the rule that ends the "shown as unknown
   too early" warning and prints which log file this month's lines go to.
 * `test-imitate-unknown` writes the exact values Fast Pair writes for "both earbuds unknown" once, so
@@ -824,7 +861,7 @@ with `adb shell rm -r /data/local/tmp/budsfix`.
   `stopped-mark.txt`, `bt-crash-seen.txt` and `check-answered`. The app writes `check-request` when you
   press Check now. The evidence records go to `evidence/`, one file per
   moment, at most one a minute, and recording stops when the folder reaches 30 MB. The Bluetooth crash
-  records go to `bt-crashes/`, and recording stops when that folder reaches 100 MB. The test runs described below use their
+  records go to `bt-crashes/`, compressed, and recording stops when that folder reaches 200 MB. The test runs described below use their
   own files whose names start with `test-`.
 * It never makes up a value. It only writes back a reading that the earbuds reported shortly before.
 * Every Bluetooth call is watched, and a call that hangs for 20 seconds ends the helper so the
@@ -838,6 +875,10 @@ with `adb shell rm -r /data/local/tmp/budsfix`.
   and keys you own.
 
 ## Limitations
+
+* The stream guard has not yet been tested against a real radio fade, with the lid closing while audio plays, with
+  the earbuds put in their case, or with my Galaxy Buds 4. When the earbuds themselves end the link without warning,
+  only its last net is there, and that net can be a few milliseconds too late.
 
 * **The Fast Pair pop-up is Google Play services' own notification.** It does not read the corrected
   values. The pop-up guard keeps it right by making the earbuds report in time. It relies on Play

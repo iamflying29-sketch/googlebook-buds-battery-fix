@@ -14,7 +14,9 @@ object Fixer {
     private const val SCRIPT = "budsfix.sh"
     private val lock = Any()
 
-    class Result(val reachable: Boolean, val running: Boolean, val stoppedByUser: Boolean, val text: String) {
+    class Result(val reachable: Boolean, val running: Boolean, val stoppedByUser: Boolean, val text: String,
+                 /** For Check now: "done" when the helper reran its self-check, "no answer" when it did not within the time. */
+                 val selfCheck: String? = null) {
         /** The helper's self-check findings that need a look (lines "attention: ..." from status). */
         val attention: List<String> get() = attentionIn(text)
     }
@@ -22,8 +24,11 @@ object Fixer {
     fun attentionIn(text: String): List<String> =
         text.lines().filter { it.startsWith("attention: ") }.map { it.removePrefix("attention: ").trim() }
 
-    /** Installs a changed script, restarts after an app update, and makes sure the fix is running. */
-    fun check(ctx: Context, appUpdated: Boolean = false): Result = synchronized(lock) {
+    /**
+     * Installs a changed script, restarts after an app update, and makes sure the fix is running. With [selfCheck]
+     * (the Check now button) it also asks the running helper to rerun its self-check and waits for the answer.
+     */
+    fun check(ctx: Context, appUpdated: Boolean = false, selfCheck: Boolean = false): Result = synchronized(lock) {
         val adb = Adb.connect(ctx)
             ?: return Result(false, false, false, if (Adb.provisioned(ctx))
                 "Wireless debugging on this device is not reachable right now."
@@ -32,11 +37,30 @@ object Fixer {
             val changed = install(ctx, it)
             val action = if (changed || appUpdated) "restart" else "ensure"
             val said = it.exec("sh $DIR/$SCRIPT $action 2>&1").trim()
+            val asked = if (selfCheck && it.exec("sh $DIR/$SCRIPT status 2>&1").lineSequence().firstOrNull()?.trim() == "running")
+                requestSelfCheck(it) else null
             val status = it.exec("sh $DIR/$SCRIPT status 2>&1").trim()
             val first = status.lineSequence().firstOrNull() ?: ""
-            Result(true, first == "running", status.contains("stopped by you"), "Supervisor said: $said\n$status")
+            Result(true, first == "running", status.contains("stopped by you"), "Supervisor said: $said\n$status", asked)
         }
     }
+
+    /**
+     * Writes a new request id to check-request and waits until the helper writes the same id to check-answered (it
+     * looks every 4 to 10 seconds; after a restart, its first look comes about 10 seconds after it starts).
+     */
+    private fun requestSelfCheck(adb: AdbClient): String {
+        val id = System.currentTimeMillis().toString()
+        adb.exec("echo $id > $DIR/check-request")
+        val until = android.os.SystemClock.uptimeMillis() + SELF_CHECK_WAIT_MS
+        while (android.os.SystemClock.uptimeMillis() < until) {
+            Thread.sleep(1_000)
+            if (adb.exec("cat $DIR/check-answered 2>/dev/null").trim() == id) return "done"
+        }
+        return "no answer"
+    }
+
+    private const val SELF_CHECK_WAIT_MS = 20_000L
 
     /** Copies the bundled script if its fingerprint differs from the device's copy. True if it changed. */
     private fun install(ctx: Context, adb: AdbClient): Boolean {

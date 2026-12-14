@@ -28,10 +28,11 @@ Googlebook, Bluetooth's start at boot can take the earbuds off LE Audio's auto-c
 no longer connect when I take them out of the case. Once after every Bluetooth start, Buds Battery
 Fix checks that list and puts them back on it if they are missing.
 
-It is built to survive system updates. After every start, and after every GooglebookOS, Bluetooth or
-Play services update, it checks that everything it relies on still works. If something stopped
-working, the app says "Needs attention" with the reason and shows a notification, so it can never
-break silently.
+It is built to survive system updates. After every start, after every GooglebookOS, Bluetooth or
+Play services update, and whenever I press Check now, it checks that everything it relies on still
+works. If something stopped working, the app says "Needs attention" with the reason and shows a
+notification, so it can never break silently. A warning about a single moment goes away by itself
+once the earbuds report again or are put away.
 
 It runs on each device itself as a small helper, with no Linux Terminal involved, and a small native
 Android app starts it again after every restart.
@@ -74,9 +75,12 @@ Android app starts it again after every restart.
   and LE Audio is allowed for them, it re-applies their LE Audio setting, which puts them back on the
   list, and 35 seconds later it confirms the result. It never touches Classic Bluetooth audio, and on
   a device that does not use LE Audio it does nothing.
-* After every start it runs a self-check, records the system build and the Bluetooth and Play
-  services versions, and logs which of them an update changed. The app shows "Needs attention" and a
-  notification if any check fails.
+* After every start, and again whenever you press **Check now** in the app, it runs a self-check,
+  records the system build and the Bluetooth and Play services versions, and logs which of them an
+  update changed. The app shows "Needs attention" and a notification if any check fails. A warning
+  about a single moment, such as a knock the earbuds did not answer, ends by itself once the helper
+  sees the earbuds report again or sees them put away, and the helper then asks the app to check at
+  once, so the warning and its notification disappear within seconds after that.
 
 ## The problem
 
@@ -261,11 +265,17 @@ does it count the knock as done. Otherwise the app says "Needs attention" with t
 helper waits the normal 90 seconds before it tries again. That warning clears itself as soon as the
 earbuds are put away, disconnect or report again. I added this after I opened the case and closed it
 again at once: the earbuds were asleep but still listed as connected, and the helper had knocked every
-21 seconds and kept the warning for a day. If the
-pop-up ever drops the earbuds although they reported less than 112 seconds earlier, the self-check
-says so too, because that would mean Play services missed the report or an update shortened its 2
-minute limit. When the pop-up does drop the earbuds, the helper knocks at once, and the stored values
-fix corrects the widget and the settings at the same moment.
+21 seconds and kept the warning for a day.
+
+If Fast Pair shows the earbuds as unknown although they reported less than 112 seconds earlier, the
+app says so too, and that warning also clears itself once the earbuds report again or are put away.
+Until December 14 nothing cleared it, and on my Tab P12 it stayed on screen for ten days. Between
+December 4 and December 13 this happened twice on my Tab P12 and once on my Googlebook. Each time,
+Play services had been reconnecting its stream to the earbuds within the 17 seconds before. On the Tab
+P12 it logged "non-BATT advertisement upgrades to BATT advertisement" both times, and Fast Pair stored
+the earbuds' next "unknown" broadcast. Once the pop-up showed only the case for less than 30 seconds;
+the other two times it kept all three levels. Whenever Fast Pair shows the earbuds as unknown, the helper knocks at once, and
+the stored values fix corrects the widget and the settings at the same moment.
 
 ### Keeping the Classic link quiet while LE Audio plays
 
@@ -385,7 +395,10 @@ It keeps the versions in `versions.txt`. When an update changed one of them, the
 from which version to which, and the self-check runs right after. `budsfix.sh status` shows every
 `attention` line and a summary. The app reads those lines at every check. If there are any, its
 window says **Needs attention** with the reasons and it shows a notification, which goes away by
-itself at the first check that finds everything working again.
+itself at the first check that finds everything working again. When a warning ends, the helper sends
+the app its own "check now" command, at most once every 30 seconds, so the app does not wait for its
+next 15 minute check. **Check now** in the app also asks the helper to run its self-check again and
+says whether it answered within 20 seconds.
 
 ### The app
 
@@ -471,13 +484,25 @@ shows a notification.
   earbuds stayed connected over LE Audio.
 * **The crash recorder:** a test run by hand read the Bluetooth manager's list of the three crashes of
   November 25, and read 10 minutes of system log, about 3.3 million characters, in 0.2 seconds, without
-  writing anything. No Bluetooth crash has happened since, so it has not yet saved a real record.
+  writing anything. From November 26 to December 12 it saved ten real records on my Googlebook, until
+  the folder passed its 100 MB limit. The first holds the chip's hardware error 0x0a. In the others that show
+  the cause, Android's Bluetooth stack stopped itself because one of its own threads did not stop in
+  time (`handler.cc:115 ClearAndWaitUntilStopped`), which is a different problem from the chip.
 * **Wireless debugging on my Tab P12:** on November 11 at 21:56, Android turned Wireless debugging off
   after a Wi-Fi drop, and the helper switched it back on within the same minute.
 * **The self-check and the warning:** on my Googlebook every check passed. I added a test line marked
   `attention` to the self-check file, and the app showed the "Buds Battery Fix needs attention"
   notification with that text. After I took the line out, the app's next check removed the
   notification.
+* **Warnings that clear themselves:** on December 14, with my earbuds in my ears and connected to my
+  Tab P12, `test-imitate-unknown` wrote the "both earbuds unknown" values. The helper put back the real
+  levels after 68 milliseconds, raised the warning and knocked. I asked the app to check right away,
+  and its notification appeared within 3 seconds. The earbuds reported 5 seconds after the knock, and
+  the helper confirmed that report at its 20 second check, ended the warning and asked the app to
+  check. The notification was gone within 2 seconds after that, about 20 seconds after it appeared. When I then pressed **Check now**, the app said "Its self-check
+  ran just now" and showed the new self-check time. On both devices the rule test passed all six cases,
+  and the helper answered a self-check request within 2 seconds on the Tab P12 and 10 seconds on the
+  Googlebook.
 
 ## Requirements
 
@@ -603,11 +628,16 @@ There is nothing to do. Open the **Buds Battery Fix** app to see:
 
 * **Fixing** in green when the fix is running, or **Not running** in red;
 * **Fixes this month** and **Last fix**;
-* **Last check by this app**, and a **Check now** button that runs the same check as the 15 minute job.
+* **Last check by this app**, and a **Check now** button that runs the same check as the 15 minute job
+  and also has the helper run its self-check again;
+* the self-check's result and the time it last ran.
 
 Closing the app's window never affects the fix.
 
-Each fix adds a line like this to the log in `/data/local/tmp/budsfix/fix-<year>-<month>.log`:
+Each fix adds a line like this to the log in `/data/local/tmp/budsfix/fix-<year>-<month>.log`. The
+helper writes every line into the file of the current month. Before December 14, a helper that kept
+running into a new month kept writing into the file of the month it started in, so the app counted 0
+fixes for that month.
 
 ```
 fixed: Fast Pair stored the buds as unknown with the case at 100%; put back the buds' latest real reading L=97% R=96% (charging false/false), reported 1 s ago
@@ -634,7 +664,9 @@ Vantage link check: closed the link to an unpaired LE device (..DC:3E), held onl
 ```
 
 At every start the log also says `self-check: all checks passed`, or how many items need attention,
-and after an update it names what changed, for example
+and when you press Check now it says `self-check requested by the app: all checks passed`. A warning
+that ends adds a `resolved:` line and `asked the app to check now`. After an update it names what
+changed, for example
 `an update was installed since the last start: Google Play services was ... and is now ...`.
 
 ### Commands
@@ -683,6 +715,8 @@ adb shell 'cd /data/local/tmp/budsfix && timeout 20 app_process -cp helper-test.
 adb shell 'cd /data/local/tmp/budsfix && timeout 40 app_process -cp helper-test.apk / local.budsfix.Helper test-quiet-timing'
 adb shell 'cd /data/local/tmp/budsfix && timeout 30 app_process -cp helper-test.apk / local.budsfix.Helper test-vantage-links'
 adb shell 'cd /data/local/tmp/budsfix && timeout 60 app_process -cp helper-test.apk / local.budsfix.Helper test-bt-crash'
+adb shell 'cd /data/local/tmp/budsfix && timeout 30 app_process -cp helper-test.apk / local.budsfix.Helper test-popup-limit'
+adb shell 'cd /data/local/tmp/budsfix && timeout 30 app_process -cp helper-test.apk / local.budsfix.Helper test-imitate-unknown'
 ```
 
 * `test-log-reader` checks the log reader's three endings: finished, stopped at the size cap and
@@ -704,6 +738,13 @@ adb shell 'cd /data/local/tmp/budsfix && timeout 60 app_process -cp helper-test.
   paired, the apps that hold its link.
 * `test-bt-crash` changes nothing and writes nothing. It prints the Bluetooth crash times of this start
   of the device and how large a record of the last 10 minutes of system log would be.
+* `test-popup-limit` changes nothing. It checks every case of the rule that ends the "shown as unknown
+  too early" warning and prints which log file this month's lines go to.
+* `test-imitate-unknown` writes the exact values Fast Pair writes for "both earbuds unknown" once, so
+  you can watch the running helper put back the real levels, raise its warning, knock and clear the
+  warning when the earbuds report. Run it only with the earbuds connected and out of the case. If no
+  helper puts the levels back within 2 seconds, it writes the earlier values back itself. The test
+  counts as one fix in the log.
 
 ## Uninstalling
 
@@ -733,8 +774,10 @@ with `adb shell rm -r /data/local/tmp/budsfix`.
 * **Your earbuds are not watched.** The helper only watches paired devices that Fast Pair marks as true
   wireless headsets with left, right and case levels.
 * **The app says Needs attention.** The reason is shown in the app and in the notification, and
-  `budsfix.sh status` lists it too. The most likely cause is a system update that changed something
-  the fix relies on. Look in the log for the "an update was installed" line to see which update it
+  `budsfix.sh status` lists it too. A warning about a single moment, such as Fast Pair showing the
+  earbuds as unknown too early or a knock they did not answer, goes away by itself once they report
+  again or are put away. A lasting one is most likely a system update that changed something the fix
+  relies on. Look in the log for the "an update was installed" line to see which update it
   was. Until it is solved, the parts of the fix that still work keep running.
 * **The log says LE Audio is switched off for them.** LE Audio is switched off for the earbuds in
   their Bluetooth settings, so the helper leaves it that way. Switch it on there if you want it.
@@ -770,14 +813,16 @@ with `adb shell rm -r /data/local/tmp/budsfix`.
     Classic link, never the LE link;
   * the Wireless debugging keeper, only where its switch file exists;
   * closing Bluetooth LE links to devices that are not paired, only when Lenovo Vantage alone has held
-    them for at least a minute, and only where its switch file exists.
+    them for at least a minute, and only where its switch file exists;
+  * sending the app its own "check now" command when a warning ends, at most once every 30 seconds.
 * It reads Bluetooth's log and Play services' log only for these steps, always with a deadline and a
   size cap, and it reads the active notifications only to find the text of Google's battery pop-up. It
   reads the Bluetooth service's report only when a device that is not paired has been connected over LE
   for at least 2 minutes, at most once every 2 minutes, with a 10 second deadline and a 4 MB cap.
 * Besides its monthly log, it rewrites only its own small state files in `/data/local/tmp/budsfix`:
   `health.txt`, `versions.txt`, `le-audio-rearm.txt`, `last-real.txt`, `stream-channel.txt`,
-  `stopped-mark.txt` and `bt-crash-seen.txt`. The evidence records go to `evidence/`, one file per
+  `stopped-mark.txt`, `bt-crash-seen.txt` and `check-answered`. The app writes `check-request` when you
+  press Check now. The evidence records go to `evidence/`, one file per
   moment, at most one a minute, and recording stops when the folder reaches 30 MB. The Bluetooth crash
   records go to `bt-crashes/`, and recording stops when that folder reaches 100 MB. The test runs described below use their
   own files whose names start with `test-`.
@@ -812,8 +857,11 @@ with `adb shell rm -r /data/local/tmp/budsfix`.
   Bluetooth service's report about who holds each LE link. If an update changes that wording, the check
   finds nothing and closes nothing.
 * I have not proven what made the Bluetooth chip crash on November 25. Removing unused links lowers
-  the load on the radio, but only a newer Intel firmware, which comes with GooglebookOS updates, can
-  fix the chip itself.
+  the load on the radio. Intel's newer firmware for this chip reaches the Googlebook only with
+  GooglebookOS updates, and I have not found a setting that prevents that crash.
+* I have not found a safe way to stop Fast Pair from showing the earbuds as unknown in the moment right
+  after Play services reconnects its stream. The helper corrects the stored values and knocks at once,
+  and the warning ends when the earbuds report again.
 * The helper puts back the latest real reading, which was a median of about 2 minutes old at the bad
   moments in my 11 days of data, because that is when the earbuds last reported. It never puts back a
   reading that is more than 10 minutes old, unless the earbuds stayed connected the whole time.

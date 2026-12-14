@@ -119,16 +119,20 @@ case "$1" in
         elif supervisor_alive; then echo "NOT running: the supervisor is waiting to start the helper"
         else echo "NOT running"; fi
         [ "$(control)" = stop ] && echo "stopped by you"
-        n=$(grep -c ' fixed: ' $D/fix-$(date +%Y-%m).log 2>/dev/null)
+        # Count by each line's own date, in the two newest log files: until 2026-12-14 a helper wrote into the file of
+        # the month it was started in, so this month's fixes can also be in last month's file.
+        LOGS=$(ls $D/fix-*.log 2>/dev/null | tail -2)
+        n=0
+        [ -n "$LOGS" ] && n=$(cat $LOGS 2>/dev/null | grep ' fixed: ' | grep -c "^$(date +%Y-%m)-")
         echo "fixes this month: ${n:-0}"
-        echo "last fix: $(grep ' fixed: ' $D/fix-$(date +%Y-%m).log 2>/dev/null | tail -1 | cut -c1-19)"
+        echo "last fix: $([ -n "$LOGS" ] && cat $LOGS 2>/dev/null | grep ' fixed: ' | tail -1 | cut -c1-19)"
         # The helper's self-check (see Helper.kt): every "attention:" line is something to look at.
         if [ -f $D/health.txt ]; then
             grep '^attention: ' $D/health.txt
             echo "self-check: $(grep -c '^ok: ' $D/health.txt) passed, $(grep -c '^attention: ' $D/health.txt) need attention, $(head -1 $D/health.txt)"
         fi
         echo "--- log ---"
-        tail -n "${2:-8}" $D/fix-$(date +%Y-%m).log 2>/dev/null
+        tail -n "${2:-8}" "$(ls -t $D/fix-*.log 2>/dev/null | head -1)" 2>/dev/null
         ;;
     *) echo "usage: sh budsfix.sh start|ensure|restart|stop|status"; exit 2 ;;
 esac

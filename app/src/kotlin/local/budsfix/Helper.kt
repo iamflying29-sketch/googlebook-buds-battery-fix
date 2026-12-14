@@ -280,6 +280,11 @@ object Helper {
     private var quietCheckAfter = 0L               // wall clock: no new look before then (app in use, or not the cause)
     @Volatile private var knockBusyUntil = 0L      // wall clock: a knock is waiting for Play services' report
     @Volatile private var guardFailedAt = 0L       // wall clock of the last failed knock while its warning stands
+    @Volatile private var popupLimitAt = 0L        // wall clock of a "shown as unknown too early" event while its warning stands
+    /** The app writes an id here when you press Check now; the helper then reruns its self-check and writes the id to CHECK_ANSWER_FILE. */
+    private val CHECK_REQUEST_FILE = File("$DIR/check-request")
+    private val CHECK_ANSWER_FILE = File("$DIR/check-answered")
+    private var answeredRequest: String? = null
     @Volatile private var quietBusy = false         // a stop is in progress
     private var lastVantageCheck = 0L               // elapsedRealtime of the last Vantage link check
     private var lastBtCrashCheck = 0L               // elapsedRealtime of the last crash-list check
@@ -305,10 +310,27 @@ object Helper {
     private var updateNote: String? = null
     private var firstCheckDone = false
 
+    /** True in the test modes run by hand: their lines go to the terminal, not into the fix's log. */
+    private var logToStdout = false
+    private val logLock = Any()
+
+    /**
+     * Appends one line to the log file of the CURRENT month (fix-YYYY-MM.log). The supervisor's output file is
+     * chosen once, when it starts the helper, so a helper started in November kept writing into November's file all
+     * of December (seen on the Lenovo Tab P12, 2026-12-14), and the count of this month's fixes read 0.
+     */
     private fun log(msg: String) {
-        val t = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US).format(Date())
-        println("$t $msg")
-        System.out.flush()
+        val d = Date()
+        val line = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US).format(d) + " " + msg + "\n"
+        synchronized(logLock) {
+            if (!logToStdout) try {
+                java.io.FileOutputStream(File(DIR, "fix-${SimpleDateFormat("yyyy-MM", Locale.US).format(d)}.log"), true)
+                    .use { it.write(line.toByteArray(Charsets.UTF_8)) }
+                return
+            } catch (_: Throwable) {}
+            print(line)
+            System.out.flush()
+        }
     }
 
     private fun now(): String = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())
@@ -324,8 +346,45 @@ object Helper {
         if (old == level to text) return
         health[item] = level to text
         if (level == "attention" && old?.first != "attention") log("needs attention: $text")
-        if (level != "attention" && old?.first == "attention") log("resolved: $text")
         writeHealth()
+        if (level != "attention" && old?.first == "attention") {
+            log("resolved: $text")
+            // The app shows a warning only from its own checks (every 15 minutes). Ask it to check now, so its
+            // "Needs attention" and its notification go away as soon as the cause is over.
+            askAppToCheck()
+        }
+    }
+
+    @Volatile private var appCheckPending = false
+    @Volatile private var lastAppCheckAsk = 0L          // elapsedRealtime of the last request to the app
+    private const val APP_CHECK_MIN_GAP_MS = 30_000L
+
+    /**
+     * Sends the app's "check now" command (local.budsfix.CHECK, which only the adb shell or the system may send).
+     * At most one request per APP_CHECK_MIN_GAP_MS; a request inside that gap is sent when the gap is over. Runs on its
+     * own thread with a time limit, so the helper never waits for it. Test runs by hand never send it.
+     */
+    private fun askAppToCheck() {
+        if (logToStdout) return
+        synchronized(this) {
+            if (appCheckPending) return
+            appCheckPending = true
+        }
+        val wait = (lastAppCheckAsk + APP_CHECK_MIN_GAP_MS - SystemClock.elapsedRealtime()).coerceAtLeast(0L)
+        Thread({
+            try {
+                if (wait > 0) SystemClock.sleep(wait)
+                appCheckPending = false
+                lastAppCheckAsk = SystemClock.elapsedRealtime()
+                val r = runBounded(listOf("/system/bin/am", "broadcast", "--user", "current", "-a", "local.budsfix.CHECK",
+                    "-n", "local.budsfix/.ControlReceiver"), 16 * 1024, 10_000)
+                val answer = r.text.lines().firstOrNull { it.contains("result=") }?.trim() ?: "ended by ${r.ended}"
+                log("asked the app to check now, so its window and notification show the change ($answer)")
+            } catch (e: Throwable) {
+                appCheckPending = false
+                log("could not ask the app to check now: $e")
+            }
+        }, "budsfix-ask-app").apply { isDaemon = true; start() }
     }
 
     @Synchronized
@@ -346,8 +405,49 @@ object Helper {
         }
     }
 
+    /**
+     * Whether a "shown as unknown too early" warning raised at [eventAt] (wall clock) ends now: "reported" when the
+     * buds' latest report came after it, "away" when they are no longer connected here and out of the case, null to
+     * keep it. Kept apart from the guard so the test mode can check every case.
+     */
+    private fun popupLimitEnd(eventAt: Long, lastReport: Long, budsPresent: Boolean): String? = when {
+        eventAt <= 0L -> null
+        lastReport > eventAt -> "reported"
+        !budsPresent -> "away"
+        else -> null
+    }
+
+    /** Runs on the guard tick: when the app asked for a self-check (Check now), run it and answer with the same id. */
+    private fun answerCheckRequest() {
+        val id = try { if (CHECK_REQUEST_FILE.exists()) CHECK_REQUEST_FILE.readText().trim() else "" } catch (_: Throwable) { "" }
+        if (id.isEmpty() || id.length > 40 || id == answeredRequest) return
+        if (answeredRequest == null) {
+            // First look after a start: a request answered by an earlier helper is not run again.
+            answeredRequest = try { CHECK_ANSWER_FILE.readText().trim() } catch (_: Throwable) { "" }
+            if (id == answeredRequest) return
+        }
+        selfCheck("requested by the app")
+        answeredRequest = id
+        try { CHECK_ANSWER_FILE.writeText("$id\n") } catch (e: Throwable) { log("could not answer the app's self-check request: $e") }
+    }
+
+    /**
+     * The self-check again, as at a start: the installed versions (an update since the last check is noted) and the adb
+     * shell user's Bluetooth privileges. The 30 s check keeps the other items current. The result file is rewritten
+     * even if nothing changed, so its time shows when this check ran.
+     */
+    private fun selfCheck(why: String) {
+        checkVersions(atStart = false)
+        checkPermission()
+        writeHealth()
+        val problems = synchronized(this) { health.values.count { it.first == "attention" } }
+        log("self-check $why: " + if (problems == 0) "all checks passed" else "$problems item(s) need attention")
+    }
+
     @JvmStatic
     fun main(args: Array<String>) {
+        // Any argument means a test run by hand: its lines go to the terminal, not into the fix's log.
+        if (args.isNotEmpty()) logToStdout = true
         try {
             if (args.firstOrNull() == "test-log-reader") { testLogReader(); System.exit(0) }
             if (args.firstOrNull() == "test-le-state") { testLeState(); System.exit(0) }
@@ -425,6 +525,8 @@ object Helper {
                 System.out.flush(); System.exit(0)
             }
             if (args.firstOrNull() == "test-knock") { HEALTH_FILE = File("$DIR/test-health.txt"); testKnock(); System.exit(0) }
+            if (args.firstOrNull() == "test-popup-limit") { testPopupLimit(); System.exit(0) }
+            if (args.firstOrNull() == "test-imitate-unknown") { testImitateUnknown(); System.exit(0) }
             if (args.firstOrNull() == "test-rearm-force") {
                 testForce = true
                 REARM_FILE = File("$DIR/test-le-audio-rearm.txt")
@@ -470,7 +572,7 @@ object Helper {
     }
 
     /** Records the system build and the Bluetooth and Play services versions, and notes any update. */
-    private fun checkVersions() {
+    private fun checkVersions(atStart: Boolean = true) {
         val now = listOf(
             "system build" to android.os.Build.FINGERPRINT,
             "Bluetooth" to (versionOf("com.google.android.bluetooth") ?: versionOf("com.android.bluetooth") ?: "unknown"),
@@ -478,14 +580,16 @@ object Helper {
         val text = now.joinToString("\n") { "${it.first}: ${it.second}" }
         health("versions", "info", now.joinToString("; ") { "${it.first} ${it.second}" })
         val before = try { VERSIONS_FILE.readText().trim() } catch (_: Throwable) { "" }
-        if (before.isNotEmpty() && before != text) {
+        if (before == text) return
+        if (before.isNotEmpty()) {
             val old = before.lines().associate { it.substringBefore(": ") to it.substringAfter(": ") }
             val changes = now.filter { old[it.first] != null && old[it.first] != it.second }
                 .joinToString("; ") { "${it.first} was ${old[it.first]} and is now ${it.second}" }
             if (changes.isNotEmpty()) {
                 updateNote = changes
-                log("an update was installed since the last start: $changes. Checking that everything still works.")
-                health("update", "info", "updated before the start at ${now()}: $changes")
+                val since = if (atStart) "the last start" else "the last check"
+                log("an update was installed since $since: $changes. Checking that everything still works.")
+                health("update", "info", "an update was installed (noticed at ${now()}): $changes")
             }
         }
         try { VERSIONS_FILE.writeText("$text\n") } catch (e: Throwable) { log("could not save the versions: $e") }
@@ -724,14 +828,20 @@ object Helper {
             if (isPixelBuds(d) && connected(d) && !NO_GUARD_FILE.exists()) {
                 val nowWall = System.currentTimeMillis()
                 val sinceReport = if (lastReportWall > 0) nowWall - lastReportWall else -1L
-                // If this happens although the guard was protecting and the buds reported recently, Google has
-                // probably shortened its 120 s limit in an update: say so, so it gets looked at.
+                // Google normally keeps the buds' levels for 2 minutes after a report. When Fast Pair shows them as
+                // unknown sooner, say so while it lasts. Seen three times in December 2026 (after 1, 16 and 64 s),
+                // each time seconds after Play services had reconnected its stream; on the Tab P12 it also logged
+                // "non-BATT advertisement upgrades to BATT advertisement" before storing the "unknown" broadcast. The
+                // pop-up kept all three levels twice and showed only the case for under 30 s once, so the text says
+                // only what the helper saw. It ends when the buds report again or are put away (see popupLimitEnd).
                 if (!NO_GUARD_FILE.exists() && sinceReport in 0 until 112_000) {
-                    health("popup-limit", "attention", "Google's pop-up dropped the buds only ${sinceReport / 1000} s after their " +
-                        "last report (${now()}); either Play services did not receive that report, or an update shortened its 2 minute limit")
+                    popupLimitAt = nowWall
+                    health("popup-limit", "attention", "Fast Pair showed the buds as unknown only ${sinceReport / 1000} s after their " +
+                        "last report (${now()}), although Google normally keeps their levels for 2 minutes. This clears by itself " +
+                        "when the buds report again or are put away")
                 }
                 armedUntilWall = nowWall + ARM_AFTER_FLIP_MS
-                knock(d, "Google's pop-up dropped the buds")
+                knock(d, "Fast Pair showed the buds as unknown")
             }
             val real = w.lastReal
             if (real == null) {
@@ -787,6 +897,15 @@ object Helper {
                         health("popup-guard", "ok", "the buds reported again after a knock they did not answer (${now()})")
                     }
                 }
+                // The same for "shown as unknown too early": it was a moment, not a lasting fault.
+                val at = popupLimitAt
+                when (popupLimitEnd(at, lastReportWall, present)) {
+                    "reported" -> { popupLimitAt = 0L; health("popup-limit", "ok", "the buds reported again (${now()}) after Fast Pair " +
+                        "had shown them as unknown too early at ${SimpleDateFormat("HH:mm:ss", Locale.US).format(Date(at))}") }
+                    "away" -> { popupLimitAt = 0L; health("popup-limit", "ok", "the buds were put away or disconnected (${now()}) after " +
+                        "Fast Pair had shown them as unknown too early at ${SimpleDateFormat("HH:mm:ss", Locale.US).format(Date(at))}") }
+                }
+                answerCheckRequest()
                 if (present && w != null) {
                     val now = System.currentTimeMillis()
                     val route = audioRoute(w.device)
@@ -1787,6 +1906,60 @@ object Helper {
         println(if (KNOCK_RFCOMM_FILE.exists()) "knock form: RFCOMM (knock-rfcomm file present)" else "Play services' LE stream channel: ${streamPsmFor(d) ?: "not found"}")
         knock(d, "test by hand")
         SystemClock.sleep(KNOCK_VERIFY_MS + 1_500)
+        System.out.flush()
+    }
+
+    /** Test run by hand, changes nothing: every case of popupLimitEnd, and the log file this month's lines go to. */
+    private fun testPopupLimit() {
+        val e = 1_000_000L
+        val cases = listOf(
+            Triple("no warning standing", Triple(0L, e + 5, true), null),
+            Triple("buds connected, no report since the event", Triple(e, e - 16_000, true), null),
+            Triple("buds connected, a report at the same moment as the event", Triple(e, e, true), null),
+            Triple("buds connected, a report after the event", Triple(e, e + 1, true), "reported"),
+            Triple("buds put away, no report since", Triple(e, e - 16_000, false), "away"),
+            Triple("buds put away, but a report came after the event", Triple(e, e + 1, false), "reported"))
+        var failed = 0
+        for ((name, input, want) in cases) {
+            val got = popupLimitEnd(input.first, input.second, input.third)
+            val ok = got == want
+            if (!ok) failed++
+            println("${if (ok) "pass" else "FAIL"}: $name: ${got ?: "keep the warning"} (expected ${want ?: "keep the warning"})")
+        }
+        println("this month's log file: $DIR/fix-${SimpleDateFormat("yyyy-MM", Locale.US).format(Date())}.log")
+        println(if (failed == 0) "all ${cases.size} cases passed" else "$failed of ${cases.size} cases FAILED")
+        System.out.flush()
+    }
+
+    /**
+     * Live test run by hand, with the owner's yes and the buds connected: writes the exact pattern Fast Pair writes for
+     * "both buds unknown" once (left -1 charging, right -1 charging; the case is kept), so the running helper must put
+     * back the real levels within milliseconds, raise its "shown as unknown too early" warning if the buds reported less
+     * than 112 s ago, knock, and end the warning when the buds report. If after 2 s the levels still read unknown (no
+     * helper running), it writes the levels it read before back itself.
+     */
+    private fun testImitateUnknown() {
+        Looper.prepareMainLooper()
+        try { Class.forName("android.app.ActivityThread").getMethod("initializeMainlineModules").invoke(null) } catch (_: Throwable) {}
+        println("adapter: way ${shellAdapter()}")
+        val d = adapter.bondedDevices.firstOrNull { isPixelBuds(it) } ?: run { println("no Pixel Buds paired"); return }
+        val before = listOf(LEFT, LEFT_CHARGING, RIGHT, RIGHT_CHARGING).associateWith { get(d, it) }
+        println("before: ${describe(d)}; connected here: ${connected(d)}")
+        if (level(before[LEFT]) !in 0..100 || level(before[RIGHT]) !in 0..100 || level(get(d, CASE)) !in 0..100) {
+            println("the buds' or the case's level is not known right now; nothing written")
+            return
+        }
+        for ((key, value) in listOf(LEFT to "-1", LEFT_CHARGING to "true", RIGHT to "-1", RIGHT_CHARGING to "true")) set(d, key, value)
+        val t0 = SystemClock.uptimeMillis()
+        println("wrote the unknown pattern at ${now()}")
+        while (SystemClock.uptimeMillis() - t0 < 2_000) {
+            if (level(get(d, LEFT)) in 0..100 && level(get(d, RIGHT)) in 0..100) break
+            SystemClock.sleep(10)
+        }
+        val back = level(get(d, LEFT)) in 0..100 && level(get(d, RIGHT)) in 0..100
+        println(if (back) "the levels were put back after ${SystemClock.uptimeMillis() - t0} ms: ${describe(d)}"
+            else "the levels were NOT put back within 2 s; writing the earlier values back myself")
+        if (!back) for ((key, value) in before) if (value != null) set(d, key, value)
         System.out.flush()
     }
 

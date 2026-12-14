@@ -70,9 +70,11 @@ class MainActivity : Activity() {
                 "If the buds are on the list or connected, it changes nothing. If not, and LE Audio is allowed " +
                 "for them, it re-applies their LE Audio setting, which puts them back on the list, and then " +
                 "confirms it. Classic Bluetooth audio is never touched.\n\n" +
-                "After every start, and after every system or app update, it checks that everything it relies " +
-                "on still works. If something stopped working, this window says \"Needs attention\" with the " +
-                "reason, and you get a notification. Each time it puts back the levels, it also saves the " +
+                "After every start, after every system or app update, and whenever you press Check now, it checks " +
+                "that everything it relies on still works. If something stopped working, this window says \"Needs " +
+                "attention\" with the reason, and you get a notification. A warning about a single moment, such as " +
+                "Fast Pair showing the buds as unknown sooner than Google's usual 2 minutes, goes away by itself once " +
+                "the buds report again or are put away. Each time it puts back the levels, it also saves the " +
                 "pop-up's text and Play services' battery log lines in its folder, so the cause can be studied. " +
                 "On a device where you switch it on, it also turns Wireless debugging back on after Android " +
                 "turned it off because Wi-Fi dropped for a moment.\n\n" +
@@ -135,9 +137,13 @@ class MainActivity : Activity() {
         result.text = "Checking..."
         Thread {
             val msg = try {
-                val r = Fixer.check(applicationContext)
+                val r = Fixer.check(applicationContext, selfCheck = true)
                 Status.record(applicationContext, r)
-                if (r.running) "The fix is running." else r.text.lineSequence().first()
+                if (r.running) "The fix is running." + when (r.selfCheck) {
+                    "done" -> " Its self-check ran just now."
+                    "no answer" -> " Its self-check did not answer within 20 seconds, so the self-check line shows its last result."
+                    else -> ""
+                } else r.text.lineSequence().first()
             } catch (e: Exception) {
                 Status.recordError(applicationContext, e.toString())
                 "The check failed: $e"

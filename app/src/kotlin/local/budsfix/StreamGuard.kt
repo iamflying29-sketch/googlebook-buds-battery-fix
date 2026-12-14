@@ -119,6 +119,7 @@ object StreamGuard {
             startLogWatch()
             startLidWatch()
             registerPlaybackWake()
+            checkModule()
             report()
             h.post(tickTask)
         }
@@ -127,6 +128,21 @@ object StreamGuard {
     /** Ends a test run: resumes the stream if the guard holds it suspended. */
     fun stopForTest() {
         if (suspendedAt != 0L || readMark()) setSuspended(false, "the test run ends", "")
+    }
+
+    /** The Bluetooth module this guard was written and tested for. A newer one may contain Google's fix. */
+    private const val TESTED_MODULE = 371899999L
+
+    private fun checkModule() {
+        val v = try {
+            @Suppress("DEPRECATION")
+            ctx.packageManager.getPackageInfo("com.google.android.bt", 0x40000000 /* MATCH_APEX */).longVersionCode
+        } catch (_: Throwable) { -1L }
+        when {
+            v == TESTED_MODULE -> health("stream-guard-module", "ok", "Bluetooth module $v, the version with the deadlock this guard prevents")
+            v > 0 -> health("stream-guard-module", "info", "the Bluetooth module is now $v (the guard was tested on $TESTED_MODULE); it stays on and is harmless if Google's fix is in it")
+            else -> health("stream-guard-module", "info", "could not read the Bluetooth module version")
+        }
     }
 
     private fun report() {
@@ -163,6 +179,8 @@ object StreamGuard {
                 stops++
                 writeMark(true)
                 log("stream guard: $why; stopped the earbuds' audio clock first (result $r, in $us us)")
+                if (r != 0) health("stream-guard-switch", "attention", "the audio switch the stream guard uses answered $r instead of 0 at ${java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(java.util.Date())}; after an Android update it may no longer stop the earbuds' audio clock")
+                else health("stream-guard-switch", "ok", "the audio switch worked the last time it was used")
                 h.post(::report)
             } else {
                 val r = audioSwitch(false)
@@ -356,9 +374,10 @@ object StreamGuard {
                     if (newState == BluetoothProfile.STATE_DISCONNECTED) linkGone(dev.address, "instant reaction")
                 }
             })
-            if (server == null) log("stream guard: the instant reaction is not available (no GATT server)")
+            if (server == null) health("stream-guard-net", "attention", "the stream guard's instant reaction could not start (no GATT server)")
+            else health("stream-guard-net", "ok", "the stream guard's instant reaction is ready")
         } catch (e: Throwable) {
-            log("stream guard: the instant reaction is not available ($e)")
+            health("stream-guard-net", "attention", "the stream guard's instant reaction could not start ($e)")
         }
     }
 
@@ -372,9 +391,11 @@ object StreamGuard {
                 var p: Process? = null
                 try {
                     p = ProcessBuilder("/system/bin/logcat", "-b", "main", "-T", "1", "-v", "brief").redirectErrorStream(true).start()
+                    health("stream-guard-log", "ok", "the stream guard reads the Bluetooth log")
                     p.inputStream.bufferedReader().forEachLine { onLogLine(it) }
+                    health("stream-guard-log", "attention", "the stream guard's log watch ended; it restarts in 5 s")
                 } catch (e: Throwable) {
-                    log("stream guard: the log watch stopped ($e)")
+                    health("stream-guard-log", "attention", "the stream guard cannot read the Bluetooth log ($e)")
                 } finally {
                     try { p?.destroy() } catch (_: Throwable) {}
                 }

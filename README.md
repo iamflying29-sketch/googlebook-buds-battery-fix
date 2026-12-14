@@ -351,7 +351,9 @@ uses during calls. With the clock stopped, the shutdown never needs that lock. I
 * **A last net:** the moment a link to the active device ends.
 
 The stream is resumed as soon as the earbuds answer again or Android has finished its teardown, and always within
-8 seconds. The guard never connects or disconnects anything, so a manual disconnect stays disconnected, and a real
+8 seconds. It checks itself through updates: it warns under Needs attention if the audio switch answers with an
+error, if its log watch stops, or if its instant reaction cannot start, and it notes when the Bluetooth module
+changes, because a newer module may contain Google's fix. The guard never connects or disconnects anything, so a manual disconnect stays disconnected, and a real
 drop reconnects by itself as before.
 
 ### Recording Bluetooth crashes

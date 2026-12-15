@@ -178,6 +178,28 @@ and a Bluetooth LE link to my phone, and a cloud gaming app had gone fullscreen 
 these set the chip off, because the detailed logs from that minute had already rolled over. So I removed
 the Bluetooth load that serves no purpose, as described in the next section.
 
+### The earbuds did not come back to my Googlebook after it had slept
+
+On December 14 I put my Pixel Buds in their case, and four minutes later my Googlebook went to sleep. I took the
+buds out again while it slept, and they connected only to my Tab P12. When the Googlebook woke, Android restarted
+its LE Audio scan for the buds' "connect to me" announcement, but in 11 minutes it received nothing: the buds did
+not announce themselves again. Android only reconnects on waking the devices that were connected when it went to
+sleep, so the buds stayed disconnected from the Googlebook.
+
+### Bluetooth on my Tab P12 ran out of file handles
+
+Bluetooth on my Tab P12 crashed on November 26 and December 4 with "cannot create timerfd: Too many open files".
+The crash reports list every open handle: of the 32,768 allowed, more than 32,500 were the same kind, an
+"eventfd". I measured it on a freshly started Bluetooth: each knock of the pop-up guard that looked the Message
+Stream channel up by its service ID leaked about 32 of them inside the tablet's Bluetooth (1,024 in 31 knocks,
+2,048 in the next 66). The same knock on the fixed channel did not grow the count in 150 knocks. The helper used to
+forget the channel whenever a knock was refused, which is normal on the tablet because Play services holds the
+channel, so almost every knock did the leaking lookup. My Googlebook's knock goes over LE and never leaked.
+
+A third crash on my Tab P12, on December 14, was Android's own: while I watched YouTube, Bluetooth asked a media
+app that Android had frozen in the background for the current track, did not handle the failed answer, and
+stopped. The helper cannot prevent that one.
+
 ### Links nobody used kept the Bluetooth radio busy
 
 Two things kept extra Bluetooth LE links open next to my LE Audio stream:
@@ -354,7 +376,27 @@ The stream is resumed as soon as the earbuds answer again or Android has finishe
 8 seconds. It checks itself through updates: it warns under Needs attention if the audio switch answers with an
 error, if its log watch stops, or if its instant reaction cannot start, and it notes when the Bluetooth module
 changes, because a newer module may contain Google's fix. The guard never connects or disconnects anything, so a manual disconnect stays disconnected, and a real
-drop reconnects by itself as before.
+drop reconnects by itself as before. With earbuds made of two devices, such as my Galaxy Buds 4, it does not
+pause the stream when only one earbud drops, because Android then keeps the other one playing and tears nothing
+down.
+
+### Reconnecting the earbuds after the Googlebook slept
+
+The helper does not wait for an announcement that may never come. Play services writes the buds' battery values
+as soon as it sees their Fast Pair broadcast; on December 15 that happened one second after the Googlebook woke.
+If the buds are then not connected to the Googlebook, the helper connects them. My rule stays intact: a real drop,
+or taking the buds out of the case, reconnects by itself, but a manual disconnect (asked for in Settings or by an
+app, seen in the Bluetooth log) stays disconnected until the buds have been back in their case. The helper never
+connects them while a bud reports charging in the case, tries at most twice in 10 minutes, and only does this
+where the buds use LE Audio and not Classic audio. On my Tab P12 they reconnect by themselves over Classic, and two
+helpers both pulling the buds could push each other off, since the buds hold two devices at a time.
+
+### Knocking without leaking on the Tab P12
+
+The helper now keeps the Message Stream channel it learned, even when a knock is refused, and saves it in the file
+`knock-rfcomm-port`, so it survives restarts. It looks the channel up again only when three knocks in a row bring
+no report from the earbuds, and at most once every 6 hours. On December 15 the first knock with this change used
+the fixed channel, and Play services had the earbuds' report 5.8 seconds later.
 
 ### Recording Bluetooth crashes
 
@@ -516,6 +558,10 @@ shows a notification.
   the earbuds' LE link without the guard reproduced the exact crash. With the clock stopped first, 10 of 10 runs
   shut down cleanly. With the guard installed, it saw a disconnect request coming, stopped the clock in 1.7 ms,
   the link dropped about 20 ms later, Android's teardown finished cleanly, and the stream resumed 306 ms after it.
+* **The reconnect assist:** on December 15 I put the buds in their case, closed the Googlebook's lid, took the
+  buds out (they connected to my Tab P12) and opened the lid a minute later. Right after the Googlebook woke, the
+  helper saw the buds and connected them, and 12 seconds later they were connected to both devices. In the same
+  test the stream guard stopped the audio clock in 1 ms when the buds went into the case.
 * **The crash recorder:** a test run by hand read the Bluetooth manager's list of the three crashes of
   November 25, and read 10 minutes of system log, about 3.3 million characters, in 0.2 seconds, without
   writing anything. From November 26 to December 12 it saved ten real records on my Googlebook, until
@@ -722,6 +768,9 @@ These empty files in `/data/local/tmp/budsfix` switch single parts on or off. Cr
 
 * `no-popup-guard` switches the pop-up guard off.
 * `no-classic-quiet` switches the Classic link fix off.
+* `knock-rfcomm-port` holds the Message Stream channel the tablet's knock uses.
+* `no-reconnect-assist` switches the reconnect assist off. While a manual disconnect blocks it, the file
+  `reconnect-manual` names the earbuds.
 * `no-stream-guard` switches the stream guard off. While the guard holds the stream suspended, the file
   `stream-guard-suspended` reads 1, so a restarted helper resumes the stream first.
 * `knock-rfcomm` makes the pop-up guard knock over RFCOMM. Use it on a device whose Play services

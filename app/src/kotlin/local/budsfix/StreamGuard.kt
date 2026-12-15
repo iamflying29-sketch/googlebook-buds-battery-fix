@@ -218,6 +218,10 @@ object StreamGuard {
     private val isConnectedOn by lazy { BluetoothDevice::class.java.getMethod("isConnected", Int::class.javaPrimitiveType) }
     private fun leConnected(d: BluetoothDevice): Boolean = try { isConnectedOn.invoke(d, 2 /* LE */) as Boolean } catch (_: Throwable) { false }
 
+    private fun otherStillConnected(addr: String): Boolean = try {
+        adapter.getRemoteDevice(addr).let { leConnected(it) }
+    } catch (_: Throwable) { false }
+
     private fun audioManager(): AudioManager? = try { ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager? } catch (_: Throwable) { null }
 
     private fun nameOf(addr: String): String = activeNames[addr] ?: "the earbuds"
@@ -363,6 +367,9 @@ object StreamGuard {
 
     private fun linkGone(addr: String, how: String) {
         if (addr !in activeAddrs) return
+        // Earbuds made of two devices (Galaxy Buds 4): while another member of the active group is still connected,
+        // Android keeps the group active and tears nothing down, so there is nothing to protect.
+        if (activeAddrs.any { it != addr && otherStillConnected(it) }) return
         setSuspended(true, "the link to ${nameOf(addr)} ended ($how)", "gone")
     }
 
@@ -404,7 +411,11 @@ object StreamGuard {
         }, "budsfix-streamguard-log").apply { isDaemon = true }.start()
     }
 
+    /** Other parts of the helper (the reconnect assist) see every log line here first. */
+    @Volatile var lineHook: ((String) -> Unit)? = null
+
     private fun onLogLine(l: String) {
+        try { lineHook?.invoke(l) } catch (_: Throwable) {}
         if (activeAddrs.isEmpty() || suspendedAt != 0L) return
         if (l.contains("disconnect_acl: Disconnecting peer")) {
             if (!l.contains("BT_TRANSPORT_LE")) return
@@ -416,6 +427,9 @@ object StreamGuard {
             setSuspended(true, "an app asked Bluetooth to disconnect ${nameOf(a)}", "local")
         } else if (l.contains("ISO disconnection from GD")) {
             if (l.contains("LOCAL_HOST")) return // normal stream stops and reconfigurations
+            // With two-device earbuds the line does not say which earbud's channel closed; one earbud dropping
+            // leaves the group active. Their last-earbud drop is caught by the link check and the instant reaction.
+            if (activeAddrs.size > 1) return
             setSuspended(true, "an audio channel to ${nameOf(activeAddrs.first())} was lost (instant reaction)", "gone")
         }
     }

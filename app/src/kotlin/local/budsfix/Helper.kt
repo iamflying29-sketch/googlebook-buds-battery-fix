@@ -277,7 +277,24 @@ object Helper {
     /** Play services' LE stream channel (PSM) to the buds, learned from the Bluetooth log, per Bluetooth start. */
     private var streamPsm = 0
     private var streamPsmFor = ""
-    @Volatile private var rfcommPort = 0           // Message Stream RFCOMM channel learned from a knock (RFCOMM devices)
+    /**
+     * Message Stream RFCOMM channel learned from a knock (RFCOMM devices, the Tab P12), kept in RFCOMM_PORT_FILE.
+     * Looking the channel up by its service ID (an SDP search) leaks about 32 eventfds inside the Tab P12's Bluetooth
+     * every time (measured 2026-12-15: 1024 handles in 31 knocks, 2048 in 66), which crashed its Bluetooth with
+     * "Too many open files" on 2026-11-26 and 12-04; a knock on the fixed channel did not (150 knocks, no growth).
+     * So the channel is looked up only when none is known, or after RFCOMM_RELEARN_MISSES knocks in a row brought no
+     * report, and at most once per RFCOMM_LOOKUP_GAP_MS.
+     */
+    @Volatile private var rfcommPort = try { File("$DIR/knock-rfcomm-port").readText().trim().toInt() } catch (_: Throwable) { 0 }
+    private val RFCOMM_PORT_FILE = File("$DIR/knock-rfcomm-port")
+    private const val RFCOMM_RELEARN_MISSES = 3
+    private const val RFCOMM_LOOKUP_GAP_MS = 6 * 3_600_000L
+    @Volatile private var rfcommMisses = 0
+    @Volatile private var rfcommLookupAt = 0L
+    private fun setRfcommPort(p: Int) {
+        rfcommPort = p
+        try { RFCOMM_PORT_FILE.writeText("$p\n") } catch (_: Throwable) {}
+    }
     private var lastQuietAt = 0L
     private var quietCheckAfter = 0L               // wall clock: no new look before then (app in use, or not the cause)
     @Volatile private var knockBusyUntil = 0L      // wall clock: a knock is waiting for Play services' report
@@ -583,6 +600,8 @@ object Helper {
         log("helper started (pid ${android.os.Process.myPid()}, Android ${android.os.Build.VERSION.RELEASE})")
         context?.let { StreamGuard.start(it, adapter, ::log, ::health) }
             ?: health("stream-guard", "attention", "the stream guard cannot start without a system context")
+        context?.let { ctx -> ReconnectAssist.start(ctx, adapter, ::log, ::health,
+            { ms, f -> worker.postDelayed({ try { f() } catch (e: Throwable) { log("reconnect assist check failed: $e") } }, ms) }, ::connected) }
         healStoppedMark()
         checkVersions()
         checkPermission()
@@ -830,6 +849,9 @@ object Helper {
             val keys = w.batch.toSet(); w.batch.clear()
             val l = get(d, LEFT); val r = get(d, RIGHT); val c = get(d, CASE)
             val lc = get(d, LEFT_CHARGING); val rc = get(d, RIGHT_CHARGING)
+            // Fast Pair just saw the buds' broadcast: they are out and in range. Connect them here if they should be.
+            // "In the case" only counts with a real level: Fast Pair also writes charging=true in its "both buds unknown" state.
+            if (isPixelBuds(d)) try { ReconnectAssist.seen(d, (level(l) in 0..100 && lc == "true") || (level(r) in 0..100 && rc == "true")) } catch (e: Throwable) { log("reconnect assist failed: $e") }
             if (level(l) in 0..100 && level(r) in 0..100) {
                 // A real reading: leave it exactly as Fast Pair wrote it. If Fast Pair just wrote the
                 // buds' values, it is the latest real reading.
@@ -1283,6 +1305,13 @@ object Helper {
             var result: String
             val port = rfcommPort
             val what = if (!viaRfcomm) "LE channel $psm" else if (port > 0) "RFCOMM channel $port" else "the RFCOMM Message Stream"
+            if (viaRfcomm && port == 0) {
+                if (System.currentTimeMillis() - rfcommLookupAt < RFCOMM_LOOKUP_GAP_MS) {
+                    log("pop-up guard: no RFCOMM channel is known and the last lookup was less than 6 hours ago; skipping this knock (a lookup leaks file handles in this device's Bluetooth)")
+                    return@Thread
+                }
+                rfcommLookupAt = System.currentTimeMillis()
+            }
             try {
                 sock = if (!viaRfcomm) d.createInsecureL2capChannel(psm)
                     else if (port > 0) BluetoothDevice::class.java.getMethod("createRfcommSocket", Int::class.javaPrimitiveType)
@@ -1297,9 +1326,9 @@ object Helper {
                 opened = s.isConnected
                 result = if (opened) "opened $what" else "could not open $what (${connectError ?: "no answer within ${KNOCK_CONNECT_LIMIT_MS / 1000} s"})"
                 if (opened) {
-                    if (viaRfcomm && port == 0) rfcommPort = try {
+                    if (viaRfcomm && port == 0) setRfcommPort(try {
                         android.bluetooth.BluetoothSocket::class.java.getDeclaredField("mPort").apply { isAccessible = true }.getInt(s)
-                    } catch (_: Throwable) { 0 }
+                    } catch (_: Throwable) { 0 })
                     SystemClock.sleep(200)
                 }
             } catch (e: Throwable) {
@@ -1315,8 +1344,9 @@ object Helper {
             }
             log("pop-up guard: knocked ($why, last report ${if (ageS >= 0) "$ageS s" else "unknown"} ago): $result, in $took ms")
             if (!opened) {
-                if (viaRfcomm) rfcommPort = 0          // look the channel up again next time
-                else { streamPsm = 0; streamPsmFor = "" }
+                // On RFCOMM a refusal is normal (Play services holds the channel) and still knocks its stream, so the
+                // learned channel is kept; see rfcommPort for why a new lookup is expensive.
+                if (!viaRfcomm) { streamPsm = 0; streamPsmFor = "" }
                 // An RFCOMM attempt that the buds refuse can still knock Play services' stream off (seen on the
                 // tablet 2026-11-11), so it is judged by the report below, like a knock that opened.
                 if (!viaRfcomm) {
@@ -1333,13 +1363,19 @@ object Helper {
                 val t = latestReportFromLog()
                 if (t != null && t >= startedWall) {
                     if (t > lastReportWall) lastReportWall = t
+                    rfcommMisses = 0
                     log("pop-up guard: Play services got the buds' report ${(t - startedWall) / 100 / 10.0} s after the knock")
                     guardFailedAt = 0L
                     health("popup-guard", "ok", "kept Google's pop-up current; ${synchronized(knockTimes) { knockTimes.size }} knocks in the last hour")
                 } else {
                     knockBusyUntil = System.currentTimeMillis() + KNOCK_AFTER_MS
                     guardFailedAt = System.currentTimeMillis()
-                    if (viaRfcomm) rfcommPort = 0
+                    if (viaRfcomm && rfcommPort > 0 && ++rfcommMisses >= RFCOMM_RELEARN_MISSES &&
+                        System.currentTimeMillis() - rfcommLookupAt > RFCOMM_LOOKUP_GAP_MS) {
+                        log("pop-up guard: $rfcommMisses knocks on RFCOMM channel $rfcommPort in a row brought no report; looking the channel up again at the next knock")
+                        rfcommMisses = 0
+                        setRfcommPort(0)
+                    }
                     log("pop-up guard: no report from the buds within ${KNOCK_VERIFY_MS / 1000} s of the knock")
                     health("popup-guard", "attention", "after the knock at ${now()}, Play services got no report from the buds within " +
                         "${KNOCK_VERIFY_MS / 1000} s")

@@ -581,8 +581,12 @@ This part runs only where the file `start-check-on` exists. Earbuds that are hea
 30 seconds with my earbuds charging in the closed case, once at about 76 percent and once full. My Googlebook heard no
 broadcast under the earbuds' own address, which is the only one the helper accepts. Fast Pair's own records from that
 night show that it heard them in the closed case only under another, changing address. I then switched this part on for
-my Googlebook. I have not restarted the Googlebook with it yet, and I have not tested full earbuds that no longer
-charge in the closed case.
+my Googlebook.
+
+I restarted the Googlebook once with it that night, with the earbuds out of the case. The helper began to listen at
+03:19:25, heard them 0.3 seconds later and asked Android to connect them. When it checked at 03:19:39, they were
+connected over LE Audio, and I had not touched anything. I have not tested a restart while my Tab P12 plays sound to the
+earbuds, and I have not tested full earbuds that no longer charge in the closed case.
 
 ### Knocking without leaking on the Tab P12
 
@@ -1274,8 +1278,8 @@ with `adb shell rm -r /data/local/tmp/budsfix`.
 
 * The newest parts are young. On December 25, 2026, the listener check, the pictures setting's guard and the rule about
   the dark display had passed their tests on my computer and two code reviews, but they had only just been installed. The
-  listening after a restart passed its test with the earbuds in the closed case, but it has not been through a real
-  restart yet.
+  listening after a restart passed its test with the earbuds in the closed case and connected them after one real
+  restart. One restart is not many.
 
 * While my earbuds are connected, the Bluetooth page in the settings of both devices currently shows only the left and
   right levels, not the case. This helper does not change that page. I am still working on that.

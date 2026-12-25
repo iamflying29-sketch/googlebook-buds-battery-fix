@@ -486,6 +486,28 @@ uses during calls. With the clock stopped, the shutdown never needs that lock. I
   earbud's channel closed, so the guard leaves that case to the link check and the last net.
 * **A last net:** the moment a link to the active device ends. After a Bluetooth restart the helper opens it again.
 
+**A short pause without need can still happen.** In December the guard paused my earbuds 20 times although their
+connection had not ended. My saved Bluetooth logs and reports show the cause of 16 of these pauses, and the rule of
+December 25 no longer pauses for any of them: 9 times the earbuds' own Classic link closed, 4 times a link to another
+device failed while it was being opened, and 3 times another device's link ended. The other 4 pauses (one on December
+15, one on December 17 and two on December 23) are unexplained, because I found nothing about them in my saved logs.
+I tested the new rule with saved logs on my computer. I have not yet watched it on the Googlebook while audio plays.
+
+These rare cases can still pause the audio. I know them from reading the code, and none of them shows up in my saved
+logs. The unexplained pauses may have been one of them:
+
+* An audio channel is lost but the earbuds stay connected, for example after a short radio fault or when one earbud
+  goes into the case. The pause lasts 1 to 3 seconds. With earbuds made of two devices this can also happen when
+  Android names only one of them as active and the other one loses its channel.
+* The earbuds do not answer the link check for 1 second but stay connected. The pause ends with their next answer, or
+  after 8 seconds at the latest.
+* The laptop or an app asks to disconnect the earbuds, and they stay connected. The pause lasts up to 3 seconds.
+* The lid closes while the earbuds are active, and the laptop stays awake. The pause lasts up to 30 seconds. The
+  guard does this on purpose, because it cannot know that the laptop will not go to sleep.
+* A system update brings a new Bluetooth module. Until the audio has stopped normally once, the end of a connection
+  that was opened before the helper started can pause the audio for up to 3 seconds. If the update also changes the
+  log lines, such pauses can come back until I adapt the guard.
+
 The guard resumes the stream as soon as the earbuds have not been the active device for 300 ms, because Android's
 teardown is then over. After a link check warning it also resumes as soon as the earbuds answer again. After a lost
 audio channel it resumes once a second has passed and the earbuds have answered a read sent after the pause. After

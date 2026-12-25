@@ -576,9 +576,13 @@ normal connect under all the rules above. When it hears nothing, it does nothing
 program heard five broadcasts of my earbuds on my Googlebook, the first after 4.7 seconds. The earbuds send the newer,
 extended kind of broadcast, which Android's scanner passes on only when it is asked for with `setLegacy(false)`.
 
-This part runs only where the file `start-check-on` exists. I have not tested yet whether the earbuds are heard from
-their closed case too. If they are, a connect could show "Connecting" there for up to 30 seconds, so it stays off until
-I know.
+This part runs only where the file `start-check-on` exists. Earbuds that are heard from their closed case could show
+"Connecting" there for up to 30 seconds, so I kept it off until I had tested that. On December 25 I listened twice for
+30 seconds with my earbuds charging in the closed case, once at about 76 percent and once full. My Googlebook heard no
+broadcast under the earbuds' own address, which is the only one the helper accepts. Fast Pair's own records from that
+night show that it heard them in the closed case only under another, changing address. I then switched this part on for
+my Googlebook. I have not restarted the Googlebook with it yet, and I have not tested full earbuds that no longer
+charge in the closed case.
 
 ### Knocking without leaking on the Tab P12
 
@@ -1270,7 +1274,8 @@ with `adb shell rm -r /data/local/tmp/budsfix`.
 
 * The newest parts are young. On December 25, 2026, the listener check, the pictures setting's guard and the rule about
   the dark display had passed their tests on my computer and two code reviews, but they had only just been installed. The
-  listening after a restart is switched off until I have tested it with the earbuds in the closed case.
+  listening after a restart passed its test with the earbuds in the closed case, but it has not been through a real
+  restart yet.
 
 * While my earbuds are connected, the Bluetooth page in the settings of both devices currently shows only the left and
   right levels, not the case. This helper does not change that page. I am still working on that.

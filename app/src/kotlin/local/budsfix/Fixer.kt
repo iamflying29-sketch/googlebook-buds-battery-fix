@@ -16,7 +16,9 @@ object Fixer {
 
     class Result(val reachable: Boolean, val running: Boolean, val stoppedByUser: Boolean, val text: String,
                  /** For Check now: "done" when the helper reran its self-check, "no answer" when it did not within the time. */
-                 val selfCheck: String? = null) {
+                 val selfCheck: String? = null,
+                 /** True when a restart was asked for and the supervisor carried it out (not blocked by its lock). */
+                 val restarted: Boolean = false) {
         /** The helper's self-check findings that need a look (lines "attention: ..." from status). */
         val attention: List<String> get() = attentionIn(text)
     }
@@ -41,7 +43,10 @@ object Fixer {
                 requestSelfCheck(it) else null
             val status = it.exec("sh $DIR/$SCRIPT status 2>&1").trim()
             val first = status.lineSequence().firstOrNull() ?: ""
-            Result(true, first == "running", status.contains("stopped by you"), "Supervisor said: $said\n$status", asked)
+            // Only "started" proves the restart happened: "already running" after the stop means the old helper
+            // survived, and "stopped by you", "failed to start" or a held lock mean nothing was restarted.
+            val restarted = action == "restart" && said.lineSequence().any { it.trim() == "started" }
+            Result(true, first == "running", status.contains("stopped by you"), "Supervisor said: $said\n$status", asked, restarted)
         }
     }
 

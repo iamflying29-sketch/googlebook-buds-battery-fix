@@ -19,7 +19,8 @@ class EnsureJob : JobService() {
             val retry = try {
                 val updated = Prefs.get(ctx).getBoolean(APP_UPDATED, false)
                 val r = Fixer.check(ctx, updated)
-                if (updated) Prefs.get(ctx).edit().putBoolean(APP_UPDATED, false).apply()
+                // Cleared only when the restart really reached the device: otherwise the old helper code would keep running.
+                if (updated && r.restarted) Prefs.get(ctx).edit().putBoolean(APP_UPDATED, false).apply()
                 Status.record(ctx, r)
                 Log.i(Adb.TAG, "check: reachable=${r.reachable} running=${r.running}")
                 // The one-off check after a restart retries until the fix runs; the periodic one

@@ -28,9 +28,29 @@ Googlebook, Bluetooth's start at boot can take the earbuds off LE Audio's auto-c
 no longer connect when I take them out of the case. Once after every Bluetooth start, Buds Battery
 Fix checks that list and puts them back on it if they are missing.
 
-It is built to survive system updates. After every start, after every GooglebookOS, Bluetooth or
-Play services update, and whenever I press Check now, it checks that everything it relies on still
-works. If something stopped working, the app says "Needs attention" with the reason and shows a
+It also keeps Bluetooth on my Googlebook from crashing when my earbuds stop being the active LE Audio device while
+audio still flows. Android's Bluetooth module there has a bug that then deadlocks. Whenever Buds Battery Fix sees a
+sign that the link is about to end, it pauses the LE Audio stream first, the way Android pauses it during calls, and
+resumes it within 8 seconds at the most. After the lid closes, it resumes when the lid opens, when the earbuds are no
+longer active, or after 30 seconds if my Googlebook stays awake.
+
+When my Pixel Buds come out of their case while my Googlebook is not connected to them, for example after it slept,
+Buds Battery Fix connects them. After I disconnected them by hand, it waits until that block ends. It never repeats a
+connect while the display is off.
+
+On my Tab P12, Bluetooth once crashed when it asked a frozen media app for the current track. Buds Battery Fix keeps
+apps with an active media session from being frozen in the background.
+
+My Tab P12 has three more faults that Buds Battery Fix works around there. Its Bluetooth never closes some of its file
+handles and crashes when it runs out of them, so Buds Battery Fix restarts Bluetooth at a quiet moment before that
+happens. Its Bluetooth sometimes stops telling the helper about battery changes, so the helper notices that and listens
+again. And Android's regular cache clean-up took the pictures of my earbuds away, so the helper keeps the one system
+setting in place that stops that clean-up from running every 10 hours.
+
+It is built to survive system updates. After every start, which includes every GooglebookOS and
+Bluetooth module update, and whenever I press Check now, it checks that everything it relies on still
+works. A Play services update that arrives while the helper runs is noted at its next start or at the
+next Check now. If something stopped working, the app says "Needs attention" with the reason and shows a
 notification, so it can never break silently. A warning about a single moment goes away by itself
 once the earbuds report again or are put away.
 
@@ -52,8 +72,8 @@ Android app starts it again after every restart.
   app update, does not make it forget the reading. A saved reading is only used within the same boot of
   the device.
 * It writes a line to its log for each fix, and the app shows how many fixes it made this month and
-  when the last one was. At each fix it also saves the text of Google's pop-up and Play services'
-  battery log lines in its folder, so the cause can be studied later.
+  when the last one was. At each fix, at most once a minute and ten times a day, it also saves the text
+  of Google's pop-up and Play services' battery log lines in its folder, so the cause can be studied later.
 * While the earbuds are connected and out of the case, it keeps Google's Fast Pair pop-up showing
   their levels. When the earbuds' last report is 90 seconds old, it briefly opens the connection that
   Play services uses to talk to the earbuds. Play services opens its own connection again within
@@ -61,8 +81,11 @@ Android app starts it again after every restart.
   does nothing.
 * While audio plays to the Pixel Buds over LE Audio and the Pixel Buds app holds a Classic Bluetooth
   connection to them in the background, it stops that app with Android's regular stop and closes the
-  idle Classic link. It reacts the moment audio starts playing. It never does this while the app is on
-  screen or updating firmware.
+  idle Classic link. It reacts the moment audio starts playing or the app opens that connection. When
+  another app, such as the Google app, is about to bring the Classic link back during LE Audio playback,
+  it keeps the Pixel Buds app from noticing the link and closes it again. It never does this while the
+  app is on screen or updating firmware, and a flanging watch logs every moment the app held its
+  Classic connection during LE Audio playback.
 * It closes Bluetooth LE links to devices that are not paired when only Lenovo Vantage has held them
   for at least a minute and no other app uses them. Out of the box it only logs which links it would
   close; a switch file turns the closing on.
@@ -70,17 +93,31 @@ Android app starts it again after every restart.
   because Wi-Fi dropped for a moment.
 * When Bluetooth crashes, it saves the system log from the 10 minutes before the crash, so the cause
   can be traced later.
+* While my earbuds are the active LE Audio device, it pauses the stream a moment before their link ends whenever it
+  sees that coming: a read they leave unanswered for a second while audio plays, a disconnect this device asked for,
+  the lid closing, or a lost audio channel. It never connects or disconnects anything itself.
+* On my Googlebook, when Fast Pair reports my Pixel Buds out of the case but they are not connected over LE Audio,
+  it connects them, at most twice in 10 minutes. A connect that failed is repeated by itself about every 10 minutes for
+  up to an hour of awake time, but never while the display is off. After a manual disconnect it waits until that block
+  ends.
+* On my Tab P12, it counts the open file handles of Bluetooth and restarts Bluetooth once at a quiet moment when about
+  20,000 of the 32,768 allowed are open. It compares the stored battery values with what it was told every 30 seconds
+  and listens again when a change was missed. And it checks the setting that keeps my earbuds' pictures 20 seconds after
+  every start and then every 6 hours of awake time.
+* Every 30 seconds it keeps the processes of apps with an active media session from being frozen in the background,
+  except sandbox processes.
 * Once after every Bluetooth start, it looks in Bluetooth's own log to see whether the Pixel Buds are
   on LE Audio's auto-connect list. If they are, or if they are connected, it changes nothing. If not,
   and LE Audio is allowed for them, it re-applies their LE Audio setting, which puts them back on the
-  list, and 35 seconds later it confirms the result. It never touches Classic Bluetooth audio, and on
-  a device that does not use LE Audio it does nothing.
+  list, and 35 seconds later it confirms the result. It never touches Classic Bluetooth audio, never does
+  this while a manual disconnect blocks the earbuds, and on a device that does not use LE Audio it does
+  nothing.
 * After every start, and again whenever you press **Check now** in the app, it runs a self-check,
   records the system build and the Bluetooth and Play services versions, and logs which of them an
   update changed. The app shows "Needs attention" and a notification if any check fails. A warning
   about a single moment, such as a knock the earbuds did not answer, ends by itself once the helper
   sees the earbuds report again or sees them put away, and the helper then asks the app to check at
-  once, so the warning and its notification disappear within seconds after that.
+  once, so the warning and its notification disappear within about 30 seconds after that.
 
 ## The problem
 
@@ -154,7 +191,18 @@ buffer underruns. The links to the earbuds, however, timed out several times, an
 kept reopening a Classic Bluetooth connection to the earbuds in the background while LE Audio played.
 When I force-stopped the Pixel Buds app at 00:41 one night as a test, the earbuds closed their
 Classic link to the Googlebook, and I heard no flanging in the next 35 minutes. The flanging comes and
-goes, so one test cannot prove the cause. I have not heard it with the fix running.
+goes, so one test cannot prove the cause.
+
+In December I heard it again during videos, with the first version of the fix running. The reason was
+another app. After every LE Audio connection of the earbuds, the Google app's headphone feature tries 14
+times within about 3 minutes to open its own Classic connections to them, first 2, 4 and 8 seconds apart
+and then every 16 seconds. The earbuds refuse those connections, but every try calls them over Classic
+Bluetooth and brings the Classic link back. The Pixel Buds app is told about the new link and opens its
+connection on it one second later. The first version of the fix closed the link once at the start of
+playback and then waited 3 minutes, or 10 minutes if the link had come back, so a video that started
+within those 3 minutes could flange for minutes. In 34 of its 64 actions that month the link was open
+again 20 seconds later. My own tests that disconnected and reconnected the earbuds started the same
+cycle each time.
 
 In its code, the Pixel Buds app opens its own connection to the earbuds only over Classic Bluetooth.
 It has a receiver that Android
@@ -194,11 +242,38 @@ The crash reports list every open handle: of the 32,768 allowed, more than 32,50
 Stream channel up by its service ID leaked about 32 of them inside the tablet's Bluetooth (1,024 in 31 knocks,
 2,048 in the next 66). The same knock on the fixed channel did not grow the count in 150 knocks. The helper used to
 forget the channel whenever a knock was refused, which is normal on the tablet because Play services holds the
-channel, so almost every knock did the leaking lookup. My Googlebook's knock goes over LE and never leaked.
+channel, so almost every knock did the leaking lookup. My Googlebook's knock goes over LE on a known channel and never
+looks the channel up; after almost a day of knocks, its Bluetooth's file table was still at 512 handles, the size of a
+freshly started Bluetooth.
 
 A third crash on my Tab P12, on December 14, was Android's own: while I watched YouTube, Bluetooth asked a media
 app that Android had frozen in the background for the current track, did not handle the failed answer, and
-stopped. The helper cannot prevent that one.
+stopped.
+
+On December 18 I found the reason in the machine code of the tablet's Bluetooth library. The function that frees a
+queue tests its two event handles the wrong way round, so it closes them only when there are none. Every ended
+connection therefore leaves handles open, and only a new Bluetooth process is free of them.
+
+### The helper stopped hearing battery changes on my Tab P12
+
+From December 18 to December 23, and again until December 25, the helper on my Tab P12 heard no battery change,
+although its status said "watching". The reason is in Lenovo's Bluetooth app: when any app takes its own battery
+listener for a device off, it removes the listeners of every app for that device. Lenovo's Settings app does that
+whenever the rows of its Bluetooth page go away, and nothing tells the helper.
+
+### The pictures of my earbuds vanished on my Tab P12
+
+The pictures of the earbuds in the Bluetooth settings are files in the cache folder of Google Play services. While less
+than 20 percent of the storage is free, Android empties every app cache that is over its share, once every 10 hours
+that the device is awake. On December 25 I measured both numbers on my nearly full Tab P12: Play services' cache was
+counted with 19.4 MB, and its share was 9.3 MB. On my Googlebook it was 16.2 MB with a share of 159.3 MB, so the
+pictures stay there.
+
+### My Googlebook connected the earbuds in the dark
+
+About two minutes after the display went off, Play services writes all three battery levels as unknown, because it has
+heard nothing for a while. The reconnect assist took that for a sign that the earbuds were near and connected them,
+although nobody was using my Googlebook.
 
 ### Links nobody used kept the Bluetooth radio busy
 
@@ -296,44 +371,67 @@ December 4 and December 13 this happened twice on my Tab P12 and once on my Goog
 Play services had been reconnecting its stream to the earbuds within the 17 seconds before. On the Tab
 P12 it logged "non-BATT advertisement upgrades to BATT advertisement" both times, and Fast Pair stored
 the earbuds' next "unknown" broadcast. Once the pop-up showed only the case for less than 30 seconds;
-the other two times it kept all three levels. Whenever Fast Pair shows the earbuds as unknown, the helper knocks at once, and
-the stored values fix corrects the widget and the settings at the same moment.
+the other two times it kept all three levels. Whenever Fast Pair shows the earbuds as unknown, the helper knocks at once
+(unless a knock is already running or waiting), and the stored values fix corrects the widget and the settings at the
+same moment.
 
 ### Keeping the Classic link quiet while LE Audio plays
 
-Android never delivers events like "link closed" to an app that carries its "stopped" mark. A
+Android never delivers events like "link opened" or "link closed" to an app that carries its "stopped"
+mark. It decides that when it sends the event, so it holds even while the app is running. A
 force-stop sets that mark, but it also cancels the app's scheduled jobs and alarms and removes its
 notifications, which I did not want. The adb shell user may set only the mark, without any of the
-rest. The moment audio starts playing (Android tells the helper through its audio playback callback),
-and every 4 seconds while audio plays to the Pixel Buds over LE Audio, the helper checks whether the
-Classic link to them is up, whether the Pixel Buds app is only in the background, and whether
-Bluetooth's log shows that app's Classic connection as open. The log check is the slow part, so the
-helper does it ahead of time while the earbuds are connected with no audio, reading only the log lines
-from about the time the Classic link came up, and keeps the result while the link stays up. If all of
-that is true, it:
+rest. The helper reads Bluetooth's log as it is written and reacts to these lines on a thread of its
+own:
 
-1. sets only the stopped mark on the Pixel Buds app;
-2. stops the app with Android's regular stop, which ends its processes but keeps its jobs, alarms and
-   notifications;
-3. closes the idle Classic link from the device's side with Android 17's `disconnectAcl`, for the
-   Classic transport only, so LE Audio keeps playing;
-4. clears the mark 150 milliseconds after the link reads closed.
+* **Another app tries a Classic connection to the earbuds** (the Google app's tries, for example) while
+  audio plays to them over LE Audio, the Classic link is down and the Pixel Buds app is only in the
+  background. The helper sets only the stopped mark on the Pixel Buds app, before the link comes up, so
+  Android does not tell that app about the link. Once the other app's try has ended, the helper closes
+  the idle Classic link from the device's side and clears the mark 150 milliseconds after the link reads
+  closed. If no link comes up within 3 seconds, or the try ends without one, it clears the mark at once.
+  The mark is never kept longer than 6.5 seconds. Nothing else happens to the Pixel Buds app: it is not
+  stopped, and the other app's try goes on as it would have.
+* **The Pixel Buds app opens its Classic connection while audio plays over LE Audio**, or audio starts
+  while it holds one (Android tells the helper through its audio playback callback, and the helper
+  also checks every 4 seconds). The helper then:
 
-In my last test it acted 3 milliseconds after playback started, the Classic link was closed 147
-milliseconds later, and the mark lasted 299 milliseconds. A watchdog clears the mark after 3 seconds at
-the most if anything stalls. If the helper ever stops while the mark is set, it clears the mark at its next start.
-It acts at most every 3 minutes. It never acts while the app is on screen or runs a foreground service,
-such as a firmware update. The app stays off Classic until I open it, Bluetooth restarts, or the
-earbuds connect or disconnect again, for example from the case. Then it reconnects as usual, and the
-fix acts again during the next LE Audio playback.
+  1. sets only the stopped mark on the Pixel Buds app;
+  2. stops the app with Android's regular stop, which ends its processes but keeps its jobs, alarms and
+     notifications;
+  3. closes the idle Classic link from the device's side with Android 17's `disconnectAcl`, for the
+     Classic transport only, so LE Audio keeps playing;
+  4. clears the mark 150 milliseconds after the link reads closed.
+
+  It does this at most 6 times in 10 minutes and at least 10 seconds apart; past that limit it waits
+  and says so under Needs attention. Android's companion service starts the Pixel Buds app again 10
+  seconds after every stop, which is normal.
+
+In an earlier test the full fix acted 3 milliseconds after playback started, the Classic link was
+closed 147 milliseconds later, and the mark lasted 299 milliseconds. A watchdog clears the mark after 3
+seconds at the most (6.5 seconds for a mark set ahead) if anything stalls. If the helper ever stops
+while the mark is set, it clears the mark at its next start. It never sets the mark when the app
+already carries one that it did not set, and it never acts while the app is on screen or runs a
+foreground service, such as a firmware update. It sets the mark ahead at most 30 times in 10 minutes.
+The Google app makes 14 tries after each connection, so this limit is only reached if something
+unusual happens, and then the helper says so under Needs attention.
+
+The helper also keeps a flanging watch. Every stretch in which the Pixel Buds app held its Classic
+connection while audio played over LE Audio is written to its log with its length, and the self-check
+shows how many such stretches there were that day, their total length and the longest one. A stretch
+longer than 20 seconds, which means the fix could not end it, is shown under Needs attention.
+
+Right after the helper starts, before the live log has shown whether the Pixel Buds app holds its
+connection, the helper searches Bluetooth's log for that app's newest Classic line instead, at most
+once a minute.
 
 On my Googlebook's Bluetooth service, `disconnectAcl` reports an error code even when it does close
 the link, so the helper ignores the code and waits until the link actually reads closed.
 
 ### Closing Bluetooth links that only Lenovo Vantage holds
 
-Every minute the helper asks Android which devices are connected over Bluetooth LE, which takes about a
-millisecond. Only when a device that is not paired has been connected for at least 2 minutes does it
+Every minute, on a device where Lenovo Vantage is installed, the helper asks Android which devices are
+connected over Bluetooth LE, which takes about a millisecond. Only when a device that is not paired has been connected for at least 2 minutes does it
 read the Bluetooth service's report, at most once every 2 minutes, with a 10 second deadline and a
 4 MB cap. That report lists, for every LE link, which apps hold it. When the only holder of a link has
 been Lenovo Vantage for at least a minute, the helper closes that link with `disconnectAcl` on the LE
@@ -367,47 +465,154 @@ uses during calls. With the clock stopped, the shutdown never needs that lock. I
 * **Link check:** while audio flows to an LE Audio device, the helper reads one small value from the earbuds every
   250 ms. In my tests they answered within 24 to 110 ms. After 1 second without an answer it stops the clock;
   Android only declares a silent link lost after 5 seconds.
-* **Disconnects the device starts itself:** Bluetooth's log shows the request about 20 ms before the link drops.
+* **Disconnects the device starts itself:** Bluetooth's log shows the request before the link drops: 26, 28 and
+  39 ms before it in my tests on December 15, and only 6 ms on December 17, when the guard still stopped the clock
+  3 ms ahead of the drop.
 * **The lid closing**, through the same device state callback Android's Bluetooth sleep code uses (on my Googlebook
-  only; my Tab P12 has no lid).
-* **A last net:** the moment a link to the active device ends.
+  only; my Tab P12 has no lid). While the lid is closed the link check pauses, because the laptop goes to sleep.
+* **A lost audio channel:** Bluetooth logs every LE Audio channel that closes. When one closes for any reason other
+  than this device ending it, for example because the earbuds closed it, the guard stops the clock. This is how the
+  guard caught my Pixel Buds going into their case on December 14 and 15, both times within 3 ms and with a clean
+  teardown. If the earbuds still answer reads sent after that a second later, the link is alive (for example only one
+  earbud went into the case), and the stream resumes at once. I have not tested that case yet. This works with
+  earbuds made of one device, such as my Pixel Buds. With earbuds made of two devices the line does not say which
+  earbud's channel closed, so the guard leaves that case to the link check and the last net.
+* **A last net:** the moment a link to the active device ends. After a Bluetooth restart the helper opens it again.
 
-The stream is resumed as soon as the earbuds answer again or Android has finished its teardown, and always within
-8 seconds. It checks itself through updates: it warns under Needs attention if the audio switch answers with an
-error, if its log watch stops, or if its instant reaction cannot start, and it notes when the Bluetooth module
+The guard resumes the stream as soon as the earbuds have not been the active device for 300 ms, because Android's
+teardown is then over. After a link check warning it also resumes as soon as the earbuds answer again. After a lost
+audio channel it resumes once a second has passed and the earbuds have answered a read sent after the pause. After
+any other warning it resumes 3 seconds later if the earbuds are still the active device, and it never holds the
+stream for more than 8 seconds. After the lid closes, it resumes when the lid opens, when the earbuds are no longer
+active, or after 30 seconds if the Googlebook stayed awake. A resume that fails is tried again, and a stream that a stopped helper left
+suspended is resumed when the helper ends or starts again. The link check uses only an opportunistic GATT client,
+which shares the link that already exists and never opens or holds one. In a test on December 15 with a tone
+playing, Android logged that the check registered as an opportunistic client, and the check got 110 answers
+during a test run of 28 seconds with a 20 second tone. On an Android version without such a client, or without
+Android's check of whether a device is connected over LE, the link check stays off. On a device without LE Audio, like
+my Tab P12, the stream guard has nothing to guard: once Bluetooth's list of supported profiles shows no LE Audio, it
+stops asking Bluetooth for the active LE Audio device and checks that list again only after a Bluetooth restart. It
+checks itself through updates: it warns under Needs attention if the audio switch answers with an error, if its
+log reader ends three times in a row within a minute of starting, if its link check cannot join the earbuds' link
+or keeps stopping the stream for reads that are never answered, if it cannot write its suspension mark, or if its
+instant reaction cannot start, and it notes when the Bluetooth module
 changes, because a newer module may contain Google's fix. The guard never connects or disconnects anything, so a manual disconnect stays disconnected, and a real
 drop reconnects by itself as before. With earbuds made of two devices, such as my Galaxy Buds 4, it does not
-pause the stream when only one earbud drops, because Android then keeps the other one playing and tears nothing
-down.
+pause the stream when only one earbud drops, because I believe Android then keeps the other one playing and tears
+nothing down. I have not tested that yet.
 
 ### Reconnecting the earbuds after the Googlebook slept
 
 The helper does not wait for an announcement that may never come. Play services writes the buds' battery values
 as soon as it sees their Fast Pair broadcast; on December 15 that happened one second after the Googlebook woke.
-If the buds are then not connected to the Googlebook, the helper connects them. My rule stays intact: a real drop,
-or taking the buds out of the case, reconnects by itself, but a manual disconnect (asked for in Settings or by an
-app, seen in the Bluetooth log) stays disconnected until the buds have been back in their case. The helper never
-connects them while a bud reports charging in the case, tries at most twice in 10 minutes, and only does this
-where the buds use LE Audio and not Classic audio. On my Tab P12 they reconnect by themselves over Classic, and two
-helpers both pulling the buds could push each other off, since the buds hold two devices at a time.
+If the buds are then not connected to the Googlebook over LE Audio, the helper waits one second, waits until its log
+reader has read every line up to that moment, checks again, and connects them. My rule stays intact: a real drop, or
+taking the buds out of the case, reconnects by itself, but a manual disconnect stays disconnected. A manual
+disconnect is one I make myself in the Bluetooth panel or in Settings; the Bluetooth log names the app that asked,
+and a disconnect asked for by any other app counts like a drop and is only noted in the helper's log.
+
+The block ends in four ways: when a bud reports charging in the case, which ends it at once; when the buds are
+connected over LE Audio again, which the helper also checks every 30 seconds; when my Googlebook restarts; or when
+the running helper has had no new battery values for the buds for 10 minutes of awake time and then gets some, for
+example after they lay in their closed case. Only awake time counts, because my Googlebook gets a report from the
+buds within a second of waking while I use them on my Tab P12, and counting the sleep would end the block after
+every sleep. Fast Pair writes only values that changed, so 10 minutes of steady values count as not seen too.
+
+The helper never connects them while a bud reports charging in the case (a connect that is waiting is dropped when
+such a report arrives), while the lid is closed, while Bluetooth is off, or while it cannot read the Bluetooth log
+(then it could miss a manual disconnect). Because Fast Pair may not write again for minutes, a connect held back by
+one of those pauses is tried again every 5 seconds for 2 minutes once the pause ends. It tries at most twice in 10
+minutes, at least a minute apart, a count that survives restarts, and only does this where LE Audio is allowed for
+the buds and Classic audio, both music and calls, is switched off for them (my Googlebook). When the helper starts
+again after a stop, it first reads the log lines it missed, as far back as Android's log still reaches, so a manual
+disconnect made in between still counts, and it connects nothing until it has caught up. My Googlebook's log
+reached back about 80 minutes when I measured it; if a stop lasted longer, the helper logs that a manual disconnect
+from before that time cannot be seen. On my Tab P12 they reconnect by themselves over Classic, and two helpers both
+pulling the buds could push each other off, since the buds hold two devices at a time.
+
+A connect that failed, or a sighting that the limits allowed no try for, is repeated by itself for up to an hour of
+awake time after the sighting, about every 10 minutes, so that one try always stays free for the next real sighting.
+Such a repeat waits while the display is off. A report in which all three levels are unknown does not count as a
+sighting any more, because it is Play services' own reset and says nothing about where the earbuds are.
+
+### Listening for the earbuds after a restart (switched off by default)
+
+After a restart on December 23 my earbuds stayed unconnected for 23 minutes although they were in range. Android then
+only waited for an announcement that the earbuds did not send, and Fast Pair had written its battery values before the
+helper started, so there was no sighting either.
+
+The reconnect assist can therefore listen once after each Bluetooth start for the Fast Pair broadcast of the earbuds,
+for at most 30 seconds, in Android's mildest scan mode and without opening a link. When it hears them, it makes one
+normal connect under all the rules above. When it hears nothing, it does nothing. In a test on December 25 a separate
+program heard five broadcasts of my earbuds on my Googlebook, the first after 4.7 seconds. The earbuds send the newer,
+extended kind of broadcast, which Android's scanner passes on only when it is asked for with `setLegacy(false)`.
+
+This part runs only where the file `start-check-on` exists. I have not tested yet whether the earbuds are heard from
+their closed case too. If they are, a connect could show "Connecting" there for up to 30 seconds, so it stays off until
+I know.
 
 ### Knocking without leaking on the Tab P12
 
 The helper now keeps the Message Stream channel it learned, even when a knock is refused, and saves it in the file
 `knock-rfcomm-port`, so it survives restarts. It looks the channel up again only when three knocks in a row bring
 no report from the earbuds, and at most once every 6 hours. On December 15 the first knock with this change used
-the fixed channel, and Play services had the earbuds' report 5.8 seconds later.
+the fixed channel, and Play services had the earbuds' report 5.8 seconds later. Right before every knock, on both
+devices, the helper checks that the earbuds' link is still up, so a knock never calls earbuds that were just
+disconnected. While that link is not up, it does not knock, and it reads no log for a knock either.
+
+### Restarting Bluetooth before it runs out of file handles
+
+Where the file `restart-full-bluetooth` exists (my Tab P12), the helper reads from Bluetooth's log how many file handles
+are open. From about 20,000 of 32,768 on, it waits for a quiet moment and then ends the Bluetooth app once with
+Android's force-stop. Android starts Bluetooth again by itself, and its switch stays on all the time. A moment is quiet
+when, for at least 3 minutes, the screen was off, nothing played, there was no call, and no earbuds, headset, phone,
+computer or shared network was connected. A mouse or a keyboard on that Bluetooth loses its connection for a few
+seconds. Two planned restarts are always at least 6 hours apart.
+
+### Noticing a lost listener
+
+On my Tab P12, the helper compares the stored battery values every 30 seconds with the last ones it was told. When a
+stored value differs at two checks in a row, a change was missed. The helper then registers a new listener first and
+takes its old one off afterwards. In that order the list never becomes empty, so the helper never causes the very fault
+it repairs, and no other app's listener is touched. It does this at most 12 times an hour. When a change was missed
+three times in a row although it listened again each time, it says so under Needs attention.
+
+### Keeping the pictures of the earbuds
+
+Where the file `keep-buds-pictures` exists (my Tab P12), the helper keeps Android's setting
+`storage_native_boot/storage_threshold_percent_high` at 2. Android's default is 20. The regular cache clean-up then runs
+only while less than 2 percent of the storage is free. The helper reads the setting 20 seconds after every start and
+then every 6 hours of awake time, and sets it again with `device_config override` if an update reset it, at most 5
+times per start. This changes the clean-up for every app: other apps' caches can grow larger between two clean-ups.
+Android's separate clean-up for a nearly full device still works. To undo it, rename the file and run
+`adb shell device_config clear_override storage_native_boot storage_threshold_percent_high`.
+
+### Keeping media apps from being frozen while Bluetooth asks them for the track
+
+For the crash on my Tab P12 while I watched YouTube, the helper keeps every app that has an active media session
+from being frozen in the background. Every 30 seconds it reads Android's media session report and runs
+`cmd activity unfreeze --sticky` once for each process of those apps; Android's own help says this "persists the
+unfrozen state for the process lifetime". I cannot tell which of an app's processes Bluetooth's request reached,
+so all of them are kept unfrozen, except isolated sandbox processes, such as Chrome's sandboxed tabs, which I
+believe cannot hold a media session. Bluetooth's request for the current track then reaches an app that can
+answer. An app whose media session becomes active, or a media app that starts a new process, is covered at the
+next check, about 30 seconds later. The trade-off, which I accepted: media apps can use a little more battery in the background.
+Android can still close them when it needs memory. The helper warns under Needs attention if an update changes
+the report or the command.
 
 ### Recording Bluetooth crashes
 
 When Bluetooth crashed on November 25, the system log from before the crash had already rolled over by
 the time I looked, so its cause could not be traced. Android's Bluetooth manager keeps a list of the
-times Bluetooth crashed since the device started. 15 seconds after every start of the helper, which a
-Bluetooth restart always causes, and every 10 minutes, the helper reads that list from the Bluetooth
-service's report, with a 10 second deadline and a 4 MB cap, and compares its length with the number it
-saved before. When it grew, the helper saves the system log from 10 minutes before the first new crash,
+times Bluetooth crashed since the device started. 15 seconds after every start of the helper, and then
+every 10 minutes while Bluetooth is on, the helper reads that list from the Bluetooth service's report, with
+a 10 second deadline and a 4 MB cap, and compares its length with the number it saved before. A quick
+Bluetooth restart, such as the one after a crash, starts the helper again only when its 30 second check
+happens to find Bluetooth off, so a crash may first be noticed at the next 10 minute read. The new count is
+saved only after the record is written, so a record cut short by the helper ending is made again. When it grew, the helper saves the system log from 10 minutes before the first new crash,
 with a 12 MB cap and a 30 second deadline, together with the Bluetooth service's report, into
-`bt-crashes/`. It only reads and saves; it changes nothing on the device. Each record is compressed with
+`bt-crashes/`. It only reads and saves; it changes nothing on the device. On my Tab P12 the main log
+covers only about 75 seconds, so a record there can lack the main log lines from before the crash. Each record is compressed with
 gzip: my uncompressed records were 7 to 12 MB, and the same log compresses to under 1 MB. Recording
 stops when the folder reaches 200 MB. Until December 14 the records were not compressed and the limit
 was 100 MB, which ten records filled.
@@ -418,7 +623,7 @@ Only with the file `keep-wireless-debugging` in the helper's folder, the helper 
 seconds whether Wireless debugging is on. If it is off, it switches it back on only when Android's
 log shows that Android itself turned it off because Wi-Fi dropped, and only once Wi-Fi is connected
 again, at most 3 times an hour. If Wireless debugging was turned off for any other reason, for example
-by hand, it stays off.
+by hand, it stays off, and the helper then looks at Android's log about it only every 5 minutes.
 
 ### Putting the earbuds back on LE Audio's auto-connect list
 
@@ -430,7 +635,9 @@ and the adb shell user may make it.
 The helper notices each new start of the Bluetooth service, by its process ID and start time. Once
 the service has run for 10 seconds, so LE Audio has loaded the paired earbuds, the helper reads the
 Pixel Buds' LE Audio setting in the current Android user. If it is not "allowed", the helper leaves
-it that way. If the earbuds are connected or connecting, it changes nothing.
+it that way. If the earbuds are connected or connecting, it changes nothing. While a manual disconnect
+blocks the earbuds, it leaves them alone too, because re-applying the setting asks LE Audio to connect
+them, and it does the step once the block has ended.
 
 Otherwise it reads that Bluetooth process's own log lines about the earbuds' LE Audio connection
 state. When the latest one says they are on the auto-connect list, it changes nothing. When there is
@@ -449,8 +656,9 @@ missing from the list and when they were on it.
 ### Staying working through updates
 
 An update of GooglebookOS, the Bluetooth module or Play services could change any of the system
-parts this fix uses. So at every start the helper checks each of them and writes the result to
-`/data/local/tmp/budsfix/health.txt`, one line per item, marked `ok`, `info` or `attention`:
+parts this fix uses. So at every start, and from then on whenever something changes, the helper checks
+each of them and writes the result to `/data/local/tmp/budsfix/health.txt`, one line per item, marked
+`ok`, `info` or `attention`:
 
 * that it could open Bluetooth as the adb shell user, and which of its four ways worked;
 * that the adb shell user still has Android's Bluetooth privileges, which the battery fix needs;
@@ -461,6 +669,24 @@ parts this fix uses. So at every start the helper checks each of them and writes
   process whose name an update changed, by its name pattern and Bluetooth's user ID, but I could not
   test that case;
 * the outcome of the LE Audio step and its confirmation;
+* that the stream guard runs and which of its warnings work, that its audio switch answers as expected, that it
+  can write its suspension mark, that it can ask Android for the active LE Audio device, that its link check can
+  join the earbuds' link and Android accepts its reads, that its log reader keeps running, that its lid watch
+  started where the device has a lid, that all of its start steps worked, that its checks do not keep failing, and
+  which Bluetooth module is installed;
+* that the reconnect assist runs and can act on this device, and that Android's connect call answered as expected
+  the last time it was used;
+* that the media freeze guard can read the media session report and the list of running processes, and that
+  Android's unfreeze command answers as expected;
+* that the pop-up guard's knocks bring a report and that it can find Play services' LE stream channel;
+* that the Classic link fix could set and clear the Pixel Buds app's stopped mark and close the link, that it
+  stays within its limits, that it can watch audio playback, and how often and how long the Pixel Buds app held
+  its Classic connection during LE Audio playback that day (the flanging watch);
+* that the crash recorder can read Bluetooth's crash list, and whether its folder is full;
+* where it is switched on, whether Wireless debugging is on;
+* that the battery levels Google Play services stores still have the form the helper understands;
+* on my Tab P12, when the listener last heard a battery change, how many file handles of Bluetooth are open, and that
+  the setting for the pictures is in place;
 * the system build and the Bluetooth and Play services versions.
 
 It keeps the versions in `versions.txt`. When an update changed one of them, the log says which one,
@@ -561,7 +787,9 @@ shows a notification.
 * **The reconnect assist:** on December 15 I put the buds in their case, closed the Googlebook's lid, took the
   buds out (they connected to my Tab P12) and opened the lid a minute later. Right after the Googlebook woke, the
   helper saw the buds and connected them, and 12 seconds later they were connected to both devices. In the same
-  test the stream guard stopped the audio clock in 1 ms when the buds went into the case.
+  test the stream guard stopped the audio clock in 1 ms when the buds went into the case. Six seconds after the buds
+  went into their case, that first version also asked Android to connect them. They did not connect, and since then
+  the helper never connects them while a bud reports charging in the case.
 * **The crash recorder:** a test run by hand read the Bluetooth manager's list of the three crashes of
   November 25, and read 10 minutes of system log, about 3.3 million characters, in 0.2 seconds, without
   writing anything. From November 26 to December 12 it saved ten real records on my Googlebook, until
@@ -623,6 +851,13 @@ folder, and add `-s <DEVICE_IP>:<PORT>` to each `adb` command so it goes to the 
 git clone https://github.com/iamflying29-sketch/googlebook-buds-battery-fix.git
 cd googlebook-buds-battery-fix/app
 KS_PASS='<your keystore password>' ./build.sh
+```
+
+This builds the version for my Googlebook. My Tab P12 runs a version with five different files, which are in the folder
+`tab-p12`. To build that one, make a second copy of the repository and copy those files over the others first:
+
+```bash
+cp tab-p12/*.kt app/src/kotlin/local/budsfix/
 ```
 
 The first build creates `keystore.jks` with your password. Keep both, because every later version
@@ -742,6 +977,8 @@ pop-up guard: knocked (audio is playing, last report 96 s ago): opened LE channe
 pop-up guard: Play services got the buds' report 7.3 s after the knock
 flanging fix: audio plays over LE Audio while the Pixel Buds app held the Classic link in the background (6 (IMPORTANT_FOREGROUND)); regular stop done; Classic link close requested (code 2147483647), closed after 459 ms; stopped mark set for 612 ms
 flanging fix: 20 s later the Classic link is still closed
+flanging fix: another app tried a Classic connection to the buds during LE Audio playback; the Pixel Buds app's stopped mark was set ahead for 1450 ms; closed the Classic link the other app had opened (closed after 120 ms)
+flanging watch: the Pixel Buds app held its Classic connection for 0.4 s while audio played over LE Audio
 Vantage link check: closed the link to an unpaired LE device (..DC:3E), held only by Lenovo Vantage for 607 s (request 2147483647)
 ```
 
@@ -764,21 +1001,33 @@ Run these with `adb shell sh /data/local/tmp/budsfix/budsfix.sh <command>`:
 
 These empty files in `/data/local/tmp/budsfix` switch single parts on or off. Create one with
 `adb shell touch /data/local/tmp/budsfix/<name>` and remove it with
-`adb shell rm /data/local/tmp/budsfix/<name>`. The helper reads them at every check.
+`adb shell rm /data/local/tmp/budsfix/<name>`. The helper reads most of them at every check. The three for the
+stream guard, the reconnect assist and the media freeze guard take effect when the helper starts again, for
+example with `sh budsfix.sh stop` and then `sh budsfix.sh start`.
 
 * `no-popup-guard` switches the pop-up guard off.
 * `no-classic-quiet` switches the Classic link fix off.
-* `knock-rfcomm-port` holds the Message Stream channel the tablet's knock uses.
+* `no-classic-premark` switches off only the stopped mark the Classic link fix sets ahead of another
+  app's Classic connection try; the rest of the fix keeps working.
+* `no-media-freeze-guard` switches the media freeze guard off.
 * `no-reconnect-assist` switches the reconnect assist off. While a manual disconnect blocks it, the file
   `reconnect-manual` names the earbuds.
-* `no-stream-guard` switches the stream guard off. While the guard holds the stream suspended, the file
-  `stream-guard-suspended` reads 1, so a restarted helper resumes the stream first.
+* `no-stream-guard` switches the stream guard off, and with it the reconnect assist, which needs the stream
+  guard's log watch to see a manual disconnect. While the guard holds the stream suspended, the file
+  `stream-guard-suspended` reads 1, so the supervisor resumes the stream when a helper ends, and a restarted
+  helper resumes it first.
 * `knock-rfcomm` makes the pop-up guard knock over RFCOMM. Use it on a device whose Play services
   uses the Classic form of the Message Stream, like my Tab P12 with Android 15.
 * `keep-wireless-debugging` switches the Wireless debugging keeper on.
 * `close-vantage-only-links` lets the Lenovo Vantage check close the links it finds. Without it, the
   check only logs them.
 * `no-vantage-link-check` switches the Lenovo Vantage check off.
+* `start-check-on` lets the reconnect assist listen for the earbuds once after each Bluetooth start. Only the Googlebook
+  version has this part.
+* `restart-full-bluetooth` switches the restart of a Bluetooth that runs out of file handles on. Only the Tab P12
+  version has this part.
+* `keep-buds-pictures` lets the helper keep the setting for the pictures in place. Only the Tab P12 version has this
+  part.
 
 ## Updating
 
@@ -788,30 +1037,40 @@ and restarts the helper with the new code. I tested this on my Googlebook.
 
 ### Testing it yourself
 
-The helper has nine test runs. Each one runs by hand, exits by itself, and leaves the running fix
-alone. Copy the app to the device first, then run them from `/data/local/tmp/budsfix`:
+The helper has thirteen test runs. Each one runs by hand, exits by itself, and leaves the running fix
+running. Copy the app to the device first, then run them from `/data/local/tmp/budsfix`:
 
 ```bash
 adb push BudsBatteryFix.apk /data/local/tmp/budsfix/helper-test.apk
 adb shell 'cd /data/local/tmp/budsfix && timeout 40 app_process -cp helper-test.apk / local.budsfix.Helper test-log-reader'
 adb shell 'cd /data/local/tmp/budsfix && timeout 30 app_process -cp helper-test.apk / local.budsfix.Helper test-le-state'
-adb shell 'cd /data/local/tmp/budsfix && timeout 100 app_process -cp helper-test.apk / local.budsfix.Helper test-rearm-force'
+adb shell 'cd /data/local/tmp/budsfix && timeout 130 app_process -cp helper-test.apk / local.budsfix.Helper test-rearm-force'
 adb shell 'cd /data/local/tmp/budsfix && timeout 15 app_process -cp helper-test.apk / local.budsfix.Helper test-audio'
 adb shell 'cd /data/local/tmp/budsfix && timeout 45 app_process -cp helper-test.apk / local.budsfix.Helper test-knock'
 adb shell 'cd /data/local/tmp/budsfix && timeout 20 app_process -cp helper-test.apk / local.budsfix.Helper test-mark'
 adb shell 'cd /data/local/tmp/budsfix && timeout 40 app_process -cp helper-test.apk / local.budsfix.Helper test-quiet-timing'
+adb shell 'cd /data/local/tmp/budsfix && timeout 60 app_process -cp helper-test.apk / local.budsfix.Helper test-classic-lines'
 adb shell 'cd /data/local/tmp/budsfix && timeout 30 app_process -cp helper-test.apk / local.budsfix.Helper test-vantage-links'
 adb shell 'cd /data/local/tmp/budsfix && timeout 60 app_process -cp helper-test.apk / local.budsfix.Helper test-bt-crash'
 adb shell 'cd /data/local/tmp/budsfix && timeout 30 app_process -cp helper-test.apk / local.budsfix.Helper test-popup-limit'
 adb shell 'cd /data/local/tmp/budsfix && timeout 30 app_process -cp helper-test.apk / local.budsfix.Helper test-imitate-unknown'
+adb shell 'cd /data/local/tmp/budsfix && timeout 40 app_process -cp helper-test.apk / local.budsfix.Helper test-stream-guard 26'
 ```
 
+* `test-stream-guard` runs only the stream guard for the given number of seconds (45 if none), logging to the
+  terminal, with its own mark `test-stream-guard-suspended` and without a saved log position. At the end it
+  resumes the stream if it holds it suspended and prints how many answers the link check got. While it runs, the
+  running helper's own stream guard and its reconnect assist stand aside, so two guards never act at once and a test
+  disconnect is not taken for a drop. Everything else in the running helper, the Classic link fix included, keeps
+  working.
 * `test-log-reader` checks the log reader's three endings: finished, stopped at the size cap and
   stopped at the deadline.
 * `test-le-state` changes nothing. It prints Bluetooth's process and what the log says about the
   earbuds' LE Audio state.
-* `test-rearm-force` re-applies the earbuds' allowed LE Audio setting even when they are already on
-  the list, then confirms the result and exits. While they are connected it changes nothing and exits
+* `test-rearm-force` runs only the LE Audio step, with its own self-check, versions, saved reading and
+  LE Audio step files, and nothing else of the helper. It re-applies the earbuds' allowed LE Audio setting
+  even when they are already on the list, then confirms the result and exits, at the latest after 120
+  seconds. While they are connected, or while a manual disconnect blocks them, it changes nothing and exits
   at once. Run it with the earbuds in the closed case.
 * `test-audio` changes nothing. It prints whether music plays, which devices are active for LE Audio
   and Classic audio, and how long ago Play services last got a report from the earbuds.
@@ -821,6 +1080,10 @@ adb shell 'cd /data/local/tmp/budsfix && timeout 30 app_process -cp helper-test.
   whether the three Android calls the Classic link fix needs are present.
 * `test-quiet-timing` changes nothing. It times each check of the Classic link fix and listens to audio
   playback changes for 8 seconds.
+* `test-classic-lines` changes nothing. It reads the last 15 minutes of Bluetooth's log and prints the
+  Classic events the fix reacts to for the Pixel Buds (other apps' Classic connection tries, the Classic
+  link coming up and going down, and RFCOMM connections opening and closing), and how long the Pixel
+  Buds app held its Classic connection in that time.
 * `test-vantage-links` changes nothing. It lists the connected LE devices and, for each one that is not
   paired, the apps that hold its link.
 * `test-bt-crash` changes nothing and writes nothing. It prints the Bluetooth crash times of this start
@@ -853,8 +1116,10 @@ with `adb shell rm -r /data/local/tmp/budsfix`.
   step 5. If Wireless debugging cannot be reached, check that **Disable adb authorization timeout** is
   on; otherwise Android drops the app's pairing after 7 days without use, and you need to repeat
   steps 4 and 5.
-* **The status says the supervisor is waiting.** It cannot find the app's code at that moment, for
-  example during an update. It tries again every 30 seconds.
+* **The status says the supervisor is waiting.** Either the helper has just ended and the supervisor waits
+  before starting it again (5 seconds, 1 minute after three quick ends in a row, or 10 minutes after six), or
+  it cannot find the app's code at that moment, for example during an update, and tries again every 30
+  seconds. The last `supervisor:` line in the log says which.
 * **The log says "no real bud reading is known yet; left as is".** The helper only uses readings it saw
   arrive itself. Right after it starts, it has none until the earbuds report once.
 * **The log says the last real reading is too old.** The reading was more than 10 minutes old and the
@@ -875,8 +1140,7 @@ with `adb shell rm -r /data/local/tmp/budsfix`.
   does not exist. If its knocks get no report, the self-check says so.
 * **The Pixel Buds app's Classic connection keeps coming back.** That is expected after you open the
   app, after a Bluetooth restart, and after the earbuds connect again. The fix closes it again during
-  the next LE Audio playback, at most every 3 minutes. If the log says "open again" after each try,
-  the helper waits 10 minutes before the next one.
+  the next LE Audio playback, at most 6 times in 10 minutes and at least 10 seconds apart.
 * **Your phone's link runs over Bluetooth LE instead of Wi-Fi.** Google's cross-device features use
   Bluetooth LE only when the laptop cannot reach the phone over Wi-Fi. Put the phone on the same Wi-Fi
   network as the laptop.
@@ -885,7 +1149,8 @@ with `adb shell rm -r /data/local/tmp/budsfix`.
 
 ## Safety and privacy notes
 
-* The helper holds no wake lock and uses no network. It only writes the four earbud values, left and
+* The helper uses no network. It holds no wake lock, except for a few minutes on my Tab P12 while it waits for a quiet
+  moment to restart Bluetooth. It only writes the four earbud values, left and
   right level and charging, of paired Fast Pair headsets, and only in the one bad combination described
   above.
 * Its other actions are these, and nothing else:
@@ -897,28 +1162,64 @@ with `adb shell rm -r /data/local/tmp/budsfix`.
     pause for usually 5 to 10 seconds before Play services restores it;
   * the Classic link fix: during LE Audio playback only, the stopped mark on the Pixel Buds app for
     612 milliseconds in my test and never more than 3 seconds, Android's regular stop of that app,
-    and closing the earbuds' idle
-    Classic link, never the LE link;
+    and closing the earbuds' idle Classic link, never the LE link; and, when another app is about to
+    bring the Classic link back during LE Audio playback, the stopped mark alone for never more than
+    6.5 seconds, then closing that idle Classic link;
   * the Wireless debugging keeper, only where its switch file exists;
   * closing Bluetooth LE links to devices that are not paired, only when Lenovo Vantage alone has held
     them for at least a minute, and only where its switch file exists;
-  * sending the app its own "check now" command when a warning ends, at most once every 30 seconds.
-* It reads Bluetooth's log and Play services' log only for these steps, always with a deadline and a
-  size cap, and it reads the active notifications only to find the text of Google's battery pop-up. It
-  reads the Bluetooth service's report only when a device that is not paired has been connected over LE
-  for at least 2 minutes, at most once every 2 minutes, with a 10 second deadline and a 4 MB cap.
+  * sending the app its own "check now" command when a warning ends, at most once every 30 seconds;
+  * the stream guard: switching the LE Audio stream off and on again with Android's "LeAudioSuspended" audio
+    setting around the end of a link, while audio flows one small GATT read from the active LE Audio earbuds
+    every 250 milliseconds through a client that only shares the existing link, and a GATT server registered
+    with Bluetooth, without any services of its own, only to be told the moment a link ends;
+  * the reconnect assist: on the Googlebook only, at most twice in 10 minutes and at least a minute apart, asking
+    Android to connect the Pixel Buds when Fast Pair reports them out of the case and they are not connected over
+    LE Audio. It never does this while the lid is closed, Bluetooth is off or the log watch is not reading. After a
+    manual disconnect it never does this until the buds have been back in the case, have been connected over LE
+    Audio again, have gone 10 minutes of awake time without new battery values, or the device has restarted;
+  * the media freeze guard: `cmd activity unfreeze --sticky` for the processes of apps with an active media
+    session, except isolated sandbox processes;
+  * only where `start-check-on` exists: one filtered Bluetooth LE scan of at most 30 seconds after a Bluetooth start,
+    which opens no link;
+  * only where `restart-full-bluetooth` exists: Android's force-stop of the Bluetooth app at a quiet moment, and
+    switching Bluetooth on again if Android does not do it by itself;
+  * only where `keep-buds-pictures` exists: setting `storage_native_boot/storage_threshold_percent_high` to 2.
+* For the stream guard it reads the system log continuously as it is written, and drains it at once. After a
+  restart it first reads the lines it missed, from this start of the device and as far back as Android's log still
+  reaches, and uses those only to notice a manual disconnect. All
+  other reads of Bluetooth's log and Play services' log are for the steps above, always with a deadline and a
+  size cap. It reads Android's media session report every 30 seconds with a 10 second deadline and a 256 KB
+  cap, and, while an app has an active media session, the list of running processes, with a 10 second deadline
+  and a 512 KB cap. It reads the active notifications only to find the text of Google's battery pop-up. It reads
+  the Bluetooth service's report about 15 seconds after each start of the helper and every 10 minutes after that,
+  for the crash recorder; for the Lenovo Vantage check it reads it only when Lenovo Vantage is installed and a
+  device that is not paired has been connected over LE for at least 2 minutes, at most once every 2 minutes and
+  not again for the same links within 10 minutes. Each read has a 10 second deadline and a 4 MB cap.
 * Besides its monthly log, it rewrites only its own small state files in `/data/local/tmp/budsfix`:
   `health.txt`, `versions.txt`, `le-audio-rearm.txt`, `last-real.txt`, `stream-channel.txt`,
-  `stopped-mark.txt`, `bt-crash-seen.txt` and `check-answered`. The app writes `check-request` when you
-  press Check now. The evidence records go to `evidence/`, one file per
-  moment, at most one a minute, and recording stops when the folder reaches 30 MB. The Bluetooth crash
-  records go to `bt-crashes/`, compressed, and recording stops when that folder reaches 200 MB. The test runs described below use their
-  own files whose names start with `test-`.
+  `stopped-mark.txt`, `bt-crash-seen.txt`, `check-answered`, `stream-guard-suspended`, `reconnect-manual`,
+  `reconnect-tries`, `reconnect-start`, `start-check-deaf`, `knock-rfcomm-port`, `knock-rfcomm-lookup`, `log-watch-last`,
+  `bt-handles`, `bt-planned-restarts`, `bt-restart-pending` and `test-stream-guard-suspended` (it resumes a stream that a killed test run left suspended). The app writes `check-request` when you
+  press Check now. The evidence records go to `evidence/`, one file per moment, at most one a minute and
+  10 a day, and recording stops when the folder reaches 30 MB. The Bluetooth crash records go to
+  `bt-crashes/`, compressed, and recording stops when that folder reaches 200 MB. Once a month's log passes
+  5 MB, the helper writes only fixes, warnings, ended warnings, its starts and its first self-check line into it
+  for the rest of that month, and the start or end of any one warning at most once every 10 minutes. The
+  supervisor's own lines and the output of its stream resume runs are still written in full. The test runs described above under Testing it yourself write their results to their own files whose
+  names start with `test-`. `test-knock` also updates `stream-channel.txt`, `knock-rfcomm-port` and
+  `knock-rfcomm-lookup`, like a real knock.
 * It never makes up a value. It only writes back a reading that the earbuds reported shortly before.
-* Every Bluetooth call is watched, and a call that hangs for 20 seconds ends the helper so the
-  supervisor can start a clean one.
-* The supervisor and the helper only ever stop their own processes, which they find by their exact
-  command line.
+* Its Bluetooth calls are watched. A call that has not returned after 20 seconds, a stream guard check that has not
+  finished after 15 seconds, an audio switch that has not returned after 10 seconds, or the helper's worker not
+  running for 2 minutes ends the helper, so the supervisor can start a clean one. A few short calls on their own
+  threads, such as opening the stream guard's GATT server, rely on Android's own time limit. It also ends itself
+  when Android's system server restarts, because its connection to Bluetooth is then gone.
+* Apart from the Classic link fix's regular stop of the Pixel Buds app and the planned restart of Bluetooth on my Tab
+  P12, the supervisor and the helper only ever
+  stop their own processes. The supervisor finds itself by its exact command line, and finds the helper by a
+  command line that starts with `app_process` and ends with the helper's class name, so test runs are left
+  alone.
 * Nothing is ever deleted. Each month gets its own log file.
 * The app's control receiver accepts commands only from the adb shell or the system, and the app proves
   that its connection reaches Android's adb service before it sends anything.
@@ -928,8 +1229,22 @@ with `adb shell rm -r /data/local/tmp/budsfix`.
 ## Limitations
 
 * The stream guard has not yet been tested against a real radio fade, with the lid closing while audio plays, with
-  the earbuds put in their case, or with my Galaxy Buds 4. When the earbuds themselves end the link without warning,
-  only its last net is there, and that net can be a few milliseconds too late.
+  only one earbud put in its case, or with my Galaxy Buds 4. Putting both earbuds in the case worked twice in real
+  use (December 14 and 15). During a call over LE Audio the stream guard leaves the stream alone, so such calls are
+  not guarded. When the earbuds end the link without any warning, only its last net is there, and that
+  net can be a few milliseconds too late.
+
+* After I disconnect my Pixel Buds from my Googlebook by hand, the reconnect assist only learns that they were back in
+  their case if the Googlebook sees them there, or from 10 minutes of awake time without news from them. If the buds
+  then lie in their closed case overnight and I open the case before I wake the Googlebook, the block stays, and I
+  tap Connect once.
+
+* The newest parts are young. On December 25, 2026, the listener check, the pictures setting's guard and the rule about
+  the dark display had passed their tests on my computer and two code reviews, but they had only just been installed. The
+  listening after a restart is switched off until I have tested it with the earbuds in the closed case.
+
+* While my earbuds are connected, the Bluetooth page in the settings of both devices currently shows only the left and
+  right levels, not the case. This helper does not change that page. I am still working on that.
 
 * **The Fast Pair pop-up is Google Play services' own notification.** It does not read the corrected
   values. The pop-up guard keeps it right by making the earbuds report in time. It relies on Play
@@ -944,7 +1259,8 @@ with `adb shell rm -r /data/local/tmp/budsfix`.
   `com.google.android.apps.wearables.maestro.companion`, and only while audio plays over LE Audio. The
   `disconnectAcl` call exists in Android 17; on older Android versions the fix cannot close the link.
 * I cannot prove with a single test that the Classic link causes the flanging, because the flanging
-  comes and goes. I have not heard it with the fix running.
+  comes and goes. The flanging watch now measures every moment the Pixel Buds app held its Classic
+  connection during LE Audio playback, so whether it is gone is shown by numbers, not only by ear.
 * The Lenovo Vantage check relies on the package name `com.lenovo.vantage` and on the wording of the
   Bluetooth service's report about who holds each LE link. If an update changes that wording, the check
   finds nothing and closes nothing.
@@ -952,8 +1268,8 @@ with `adb shell rm -r /data/local/tmp/budsfix`.
   the load on the radio. Intel's newer firmware for this chip reaches the Googlebook only with
   GooglebookOS updates, and I have not found a setting that prevents that crash.
 * I have not found a safe way to stop Fast Pair from showing the earbuds as unknown in the moment right
-  after Play services reconnects its stream. The helper corrects the stored values and knocks at once,
-  and the warning ends when the earbuds report again.
+  after Play services reconnects its stream. The helper corrects the stored values and knocks at once
+  (unless a knock is already running or waiting), and the warning ends when the earbuds report again.
 * The helper puts back the latest real reading, which was a median of about 2 minutes old at the bad
   moments in my 11 days of data, because that is when the earbuds last reported. It never puts back a
   reading that is more than 10 minutes old, unless the earbuds stayed connected the whole time.
@@ -980,7 +1296,14 @@ with `adb shell rm -r /data/local/tmp/budsfix`.
   * `src/kotlin/local/budsfix/Helper.kt` is the helper that watches and corrects the stored values,
     keeps Google's pop-up right, keeps the Classic link quiet during LE Audio, closes links only Lenovo
     Vantage holds, does the LE Audio step, keeps Wireless debugging on where asked, records evidence and
-    Bluetooth crashes, and runs the self-check;
+    Bluetooth crashes, runs the self-check, and starts the stream guard, the reconnect assist and the media
+    freeze guard;
+  * `StreamGuard.kt` is the stream guard, which pauses the LE Audio stream before a link ends so that Android's
+    Bluetooth does not deadlock;
+  * `ReconnectAssist.kt` is the reconnect assist, which connects my Pixel Buds to my Googlebook when they come out
+    of the case and are not connected, and keeps a manual disconnect in place;
+  * `MediaFreezeGuard.kt` is the media freeze guard, which keeps apps with an active media session from being
+    frozen in the background;
   * `Fixer.kt` installs the supervisor script and keeps the fix running;
   * `Adb.kt` and `AdbClient.kt` are the app's own connection to the device's Wireless debugging;
   * `EnsureJob.kt` and `Receivers.kt` are the checks at every restart and every 15 minutes, and the
@@ -988,6 +1311,11 @@ with `adb shell rm -r /data/local/tmp/budsfix`.
   * `Status.kt` remembers the last check and shows the "not running" notification;
   * `MainActivity.kt` is the app window;
   * `build.sh` builds and signs the APK.
+* `tab-p12/` holds the files in which the version on my Tab P12 differs:
+  * `Helper.kt` and `ReconnectAssist.kt` replace the files of the same name;
+  * `HandleGuard.kt` restarts Bluetooth at a quiet moment before it runs out of file handles;
+  * `ListenerHealth.kt` decides whether a battery change was missed;
+  * `PicturesGuard.kt` keeps the setting for the pictures of the earbuds in place.
 * `device/budsfix.sh` is the supervisor that runs on the device. The app bundles it and installs it.
 
 ## Related projects

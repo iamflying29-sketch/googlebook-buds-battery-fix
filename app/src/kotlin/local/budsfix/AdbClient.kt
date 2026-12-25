@@ -108,7 +108,7 @@ class AdbClient private constructor(private val raw: Socket) : Closeable {
         private const val A_STLS_VERSION = 0x01000000
         private const val MAX_PAYLOAD = 1024 * 1024
 
-        /** A whole command, including a supervisor start or stop, must finish within this. */
+        /** A whole command, including a recorder start or stop, must finish within this. */
         const val EXEC_DEADLINE_MS = 120_000L
         const val EXEC_MAX_OUTPUT = 1024 * 1024
 
@@ -162,7 +162,7 @@ class AdbClient private constructor(private val raw: Socket) : Closeable {
                 m = c.read()
                 if (m.cmd != A_CNXN) throw IOException("no CNXN after TLS (key not paired?)")
                 // Connecting is quick; a command may run quietly for a while (a restart waits for the
-                // old supervisor to exit), so reads get a generous limit from here on, still bounded.
+                // old recorder to exit), so reads get a generous limit from here on, still bounded.
                 s.soTimeout = 75_000
                 return c
             } catch (e: Exception) {

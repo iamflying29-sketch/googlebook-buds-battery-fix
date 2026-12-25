@@ -474,7 +474,14 @@ uses during calls. With the clock stopped, the shutdown never needs that lock. I
   than this device ending it, for example because the earbuds closed it, the guard stops the clock. This is how the
   guard caught my Pixel Buds going into their case on December 14 and 15, both times within 3 ms and with a clean
   teardown. If the earbuds still answer reads sent after that a second later, the link is alive (for example only one
-  earbud went into the case), and the stream resumes at once. I have not tested that case yet. This works with
+  earbud went into the case), and the stream resumes at once. I have not tested that case yet. Bluetooth writes the
+  same log line for every connection that closes. Until December 25 the guard took each of them for a lost audio
+  channel and sometimes paused my earbuds for 3 seconds without need, for example when their own Classic link closed
+  or when the Googlebook could not reach my phone. The guard now follows which connection each number in the log
+  belongs to, and it pauses the stream only when an audio channel or the earbuds' own LE link really ended. If it
+  does not know a number, Bluetooth's next log line decides. After a system update that changes these log lines, the
+  guard shows a warning when link changes no longer have their line three times in a row. I tested the changed lines
+  only on my computer, not with a real update. This works with
   earbuds made of one device, such as my Pixel Buds. With earbuds made of two devices the line does not say which
   earbud's channel closed, so the guard leaves that case to the link check and the last net.
 * **A last net:** the moment a link to the active device ends. After a Bluetooth restart the helper opens it again.

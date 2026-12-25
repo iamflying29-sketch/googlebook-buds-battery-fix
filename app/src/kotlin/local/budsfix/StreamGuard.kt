@@ -422,6 +422,7 @@ object StreamGuard {
             @Suppress("DEPRECATION")
             ctx.packageManager.getPackageInfo("com.google.android.bt", 0x40000000 /* MATCH_APEX */).longVersionCode
         } catch (_: Throwable) { -1L }
+        moduleVersion = v
         when {
             v == TESTED_MODULE -> health("stream-guard-module", "ok", "Bluetooth module $v, the version with the deadlock this guard prevents")
             v > 0 -> health("stream-guard-module", "info", "the Bluetooth module is now $v (the guard was tested on $TESTED_MODULE); the guard stays on. If this version contains Google's fix, the guard is no longer needed, but it still pauses the earbuds' audio briefly when a link is about to end")
@@ -998,9 +999,11 @@ object StreamGuard {
     private fun openGattServer(gen: Int) {
         try {
             val bm = ctx.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
+            val since = SystemClock.uptimeMillis()
             val s1 = bm.openGattServer(ctx, object : BluetoothGattServerCallback() {
                 override fun onConnectionStateChange(dev: BluetoothDevice, status: Int, newState: Int) {
                     if (newState == BluetoothProfile.STATE_DISCONNECTED) linkGone(dev.address, "instant reaction")
+                    checkLogShape(newState == BluetoothProfile.STATE_CONNECTED, since)
                 }
             })
             // Compared and stored in one lock with closeServer, so a server of an older Bluetooth process is never kept.
@@ -1053,6 +1056,7 @@ object StreamGuard {
                     p = ProcessBuilder("/system/bin/logcat", "-b", "main", "-v", "epoch", "-T", from).redirectErrorStream(true).start()
                     logProc = p
                     lastLineUptime = SystemClock.uptimeMillis()
+                    linkOfHandle.clear(); pendingEnd = -1 // connections may have ended while no reader ran
                     var live = since == 0L
                     p.inputStream.bufferedReader().forEachLine { line ->
                         inLine = true
@@ -1078,6 +1082,7 @@ object StreamGuard {
                         lastLineUptime = SystemClock.uptimeMillis()
                         if (live && !logWatchOk) {
                             // Only live reading counts as watching: during the replay the reconnect assist waits.
+                            logOkSince = SystemClock.uptimeMillis()
                             logWatchOk = true
                             health("stream-guard-log", "ok", "the stream guard reads the Bluetooth log")
                             if (started) h.post(::report)
@@ -1124,7 +1129,124 @@ object StreamGuard {
         for (f in lineHooks) try { f(l, wall, replay) } catch (_: Throwable) {}
     }
 
+    /**
+     * What each open connection number (handle) in Bluetooth's log belongs to: the end of a device's address for its LE
+     * link, [CLASSIC] for a Classic link, [CHANNEL] for an LE audio channel. Bluetooth writes "ISO disconnection from GD"
+     * for every number that closes. Until 2026-12-25 the guard took each such line for a lost audio channel and paused the
+     * earbuds for 3 s: 18 of that December's 19 wrong pauses came from it, most of those with a known cause when the
+     * earbuds' own Classic link closed, which carries no LE Audio. Log reader thread only.
+     */
+    private val linkOfHandle = HashMap<Int, String>()
+    private const val CLASSIC = "classic"
+    private const val CHANNEL = "audio"
+    private val UP = Regex("Acl connected peer:\\S*([0-9a-fA-F]{2}:[0-9a-fA-F]{2}) .*handle:(\\d+)(?!\\w)")
+    private val DOWN = Regex("ISO disconnection from GD, handle: 0x([0-9a-fA-F]+)")
+    private val REASON = Regex("0x[0-9a-f]{2}\\b|LOCAL_HOST|CONNECTION_TIMEOUT|REMOTE_USER|FAILED_ESTABLISHMENT")
+    private val CIS_UP = Regex("CIS established event.* handle: 0x([0-9a-fA-F]+)")
+    private val CIS_DOWN = Regex("cis_handle 0x([0-9a-fA-F]+)")
+
+    /** A closed number that the helper does not know (opened before its start), and since when; -1 = none. */
+    private var pendingEnd = -1
+    private var pendingAt = 0L
+    /** Whether this Bluetooth version names a closed audio channel in a line of its own ("disconnection_complete: ... cis_handle"). */
+    private var cisLineSeen = false
+    @Volatile private var moduleVersion = -1L
+
+    /**
+     * Follows the connection numbers and returns true when [l] proves that an audio channel or the LE link of the active
+     * earbuds ended without this device closing it. For an unknown number Bluetooth's next line decides, which it writes
+     * in the same millisecond. If this Bluetooth version is not known to write that line (after an update, until it is
+     * seen once), an unknown number counts as lost, as before.
+     */
+    private fun channelLost(l: String): Boolean {
+        if (!l.contains("andle")) {
+            if (pendingEnd < 0 || !l.contains("bta_dm_acl_down") || !l.contains("BT_TRANSPORT_LE") || suffixMatch(l) == null) return false
+            return pendingFits()
+        }
+        if (l.contains("Acl connected peer:")) {
+            // An address that an update hides completely ("xx:xx") does not match: its link then counts as unknown.
+            UP.find(l)?.let { m ->
+                m.groupValues[2].toIntOrNull()?.let {
+                    linkOfHandle[it] = if (l.contains("BT_TRANSPORT_BR_EDR")) CLASSIC else m.groupValues[1].lowercase()
+                    logShape.line(LogShape.UP, SystemClock.uptimeMillis())
+                }
+            }
+            return false
+        }
+        if (l.contains("CIS established event")) {
+            CIS_UP.find(l)?.groupValues?.get(1)?.toIntOrNull(16)?.let { linkOfHandle[it] = CHANNEL }
+            return false
+        }
+        if (l.contains("disconnection_complete") && l.contains("cis_handle 0x")) {
+            cisLineSeen = true
+            return pendingEnd >= 0 && CIS_DOWN.find(l)?.groupValues?.get(1)?.toIntOrNull(16) == pendingEnd && pendingFits()
+        }
+        if (!l.contains("ISO disconnection from GD")) return false
+        val handle = DOWN.find(l)?.groupValues?.get(1)?.toIntOrNull(16)
+        // The reason is checked by its word and by its number: the number is fixed by the Bluetooth standard.
+        val why = l.substringAfter("reason", "")
+        if (handle != null && REASON.containsMatchIn(why)) logShape.line(LogShape.DOWN, SystemClock.uptimeMillis())
+        // The number is free from here on, and Bluetooth may give it to another connection next.
+        val who = if (handle == null) null else linkOfHandle.remove(handle)
+        if (why.contains("LOCAL_HOST") || why.contains("0x16")) return false // normal stream stops and reconfigurations
+        // A link that failed right after it was opened (for example to a phone that Google's cross-device service calls).
+        // An audio channel that was never established ends with another log line, so this cannot be the earbuds' channel.
+        if (why.contains("0x3e") || why.contains("FAILED_ESTABLISHMENT")) return false
+        return when (who) {
+            CHANNEL -> true
+            CLASSIC -> false
+            null -> if (handle != null && (cisLineSeen || moduleVersion == TESTED_MODULE)) { pendingEnd = handle; pendingAt = SystemClock.uptimeMillis(); false } else true
+            else -> activeAddrs.any { it.takeLast(5).lowercase() == who }
+        }
+    }
+
+    private fun pendingFits(): Boolean { val fits = SystemClock.uptimeMillis() - pendingAt < 2_000L; pendingEnd = -1; return fits }
+
+    /**
+     * Notices when an Android update changes the two log lines above. Android's GATT server tells the helper about every
+     * LE link that opens or ends, and Bluetooth writes the matching line within milliseconds. When that line is missing
+     * at three such moments in a row, at least 10 s apart, a warning says so; the next line that fits ends it.
+     */
+    private class LogShape(val tell: (Boolean) -> Unit) {
+        private val lastLine = java.util.concurrent.atomic.AtomicLongArray(2)
+        private val misses = IntArray(2)
+        private val lastMiss = LongArray(2)
+        private var warned = false
+
+        fun line(kind: Int, now: Long) = lastLine.set(kind, now)
+
+        /** Called [WAIT_MS] after a link opened (UP) or ended (DOWN) at [at]. */
+        @Synchronized fun check(kind: Int, at: Long) {
+            if (lastLine.get(kind) >= at - WAIT_MS) {
+                misses[kind] = 0
+                if (warned && misses.all { it < 3 }) { warned = false; tell(true) }
+            } else if (misses[kind] == 0 || at - lastMiss[kind] >= 10_000L) {
+                lastMiss[kind] = at
+                if (++misses[kind] >= 3 && !warned) { warned = true; tell(false) }
+            }
+        }
+
+        companion object { const val UP = 0; const val DOWN = 1; const val WAIT_MS = 5_000L }
+    }
+
+    private val logShape = LogShape { ok ->
+        if (ok) health("stream-guard-log-lines", "ok", "Bluetooth's log names opening and ending links in the known form again")
+        else health("stream-guard-log-lines", "attention", "Bluetooth's log no longer names opening or ending links in the known form (after an update?); the stream guard may miss a lost audio channel in the log, or pause the earbuds for up to 3 s without need. Its other early warnings do not use these lines")
+    }
+
+    /** Compares a link change that Android reported with the log, only while the log has been read for a while. */
+    private fun checkLogShape(up: Boolean, serverSince: Long) {
+        val at = SystemClock.uptimeMillis()
+        // A new server is also told about links that were open before; those have no new line.
+        if (!logWatchOk || at - logOkSince < 10_000L || (up && at - serverSince < 10_000L)) return
+        h.postDelayed({ if (logWatchOk && at >= logOkSince) logShape.check(if (up) LogShape.UP else LogShape.DOWN, at) }, LogShape.WAIT_MS)
+    }
+
+    /** uptime at which the current log reader became live. */
+    @Volatile private var logOkSince = 0L
+
     private fun guardLine(l: String) {
+        val lost = channelLost(l) // before the return below: connections are followed also while nothing is active
         if (activeAddrs.isEmpty() || suspendedAt != 0L) return
         if (l.contains("disconnect_acl: Disconnecting peer")) {
             if (!l.contains("BT_TRANSPORT_LE")) return
@@ -1134,8 +1256,7 @@ object StreamGuard {
             if (l.contains("transport=1")) return
             val a = suffixMatch(l) ?: return
             setSuspended(true, "an app asked Bluetooth to disconnect ${nameOf(a)}", "local")
-        } else if (l.contains("ISO disconnection from GD")) {
-            if (l.contains("LOCAL_HOST")) return // normal stream stops and reconfigurations
+        } else if (lost) {
             // With two-device earbuds the line does not say which earbud's channel closed; one earbud dropping
             // leaves the group active. Their last-earbud drop is caught by the link check and the instant reaction.
             if (activeAddrs.size > 1) return
